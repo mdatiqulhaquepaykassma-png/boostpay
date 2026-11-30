@@ -47,12 +47,17 @@ with tempfile.TemporaryDirectory(prefix='boostpay-p2p-test-', dir='/home/user') 
         def choose(code): assert request('/api/user/currency',{'code':code},token)[0]==200
         first={'senderId':'1','recipientId':'2','amount':120,'currency':'BDT','expectedRate':120,'usdAmount':999999,'idempotencyKey':'test-intent-00001','transferVersion':2}
         status,result=send(first);assert status==200 and result['sentTx']['amount']==1 and result['sender']['balance']==99 and result['recipient']['balance']==1
+        status,receipt_check=request('/api/transfer/status',first,token);assert status==200 and receipt_check.get('status')=='completed' and receipt_check['sentTx']['id']==result['sentTx']['id'] and receipt_check['recvTx']['id']==result['recvTx']['id']
+        status,missing_check=request('/api/transfer/status',{**first,'idempotencyKey':'test-status-missing'},token);assert status==200 and missing_check.get('status')=='not_found'
+        status,after_status_check=request('/api/users/1',token=token);assert status==200 and after_status_check['user']['balance']==99
+        status,conflict_check=request('/api/transfer/status',{**first,'amount':120.01},token);assert status==409 and conflict_check.get('status')=='conflict'
         locked={'entryAmount':120,'currency':'BDT','rate':120,'usdAmount':1}
         assert result['sentTx'].get('transferIntent')==locked and result['recvTx'].get('transferIntent')==locked
         status,sender_notifs=request('/api/notifications/1',token=token);assert status==200
         sender_notif=next(n for n in sender_notifs if n.get('referenceId')==result['sentTx']['id'])
         assert sender_notif['amount']==1 and sender_notif['metadata']['transferIntent']==locked and '120.00 BDT' in sender_notif['message']
         status,recipient_login=request('/api/users/login',{'email':'sandboxreceiver@gmail.com','password':'sandboxpass'});assert status==200,recipient_login;recipient_token=recipient_login['token']
+        status,wrong_owner_check=request('/api/transfer/status',first,recipient_token);assert status==403 and wrong_owner_check.get('status')=='unavailable'
         status,recipient_notifs=request('/api/notifications/2',token=recipient_token);assert status==200
         recipient_notif=next(n for n in recipient_notifs if n.get('referenceId')==result['recvTx']['id'])
         assert recipient_notif['amount']==1 and recipient_notif['metadata']['transferIntent']==locked and '120.00 BDT' in recipient_notif['message']

@@ -42,6 +42,7 @@ export const P2PTransferModal: FC<Props> = ({
   const [recipientId, setRecipientId] = useState('');
   const [amount, setAmount] = useState('');
   const [error, setError] = useState('');
+  const [pendingStatusNotice, setPendingStatusNotice] = useState('');
   // Admin "sent money" hold — shown ONLY when the user taps Send (owner request:
   // no standing notice anywhere else in the app).
   const [lockNotice, setLockNotice] = useState('');
@@ -52,7 +53,52 @@ export const P2PTransferModal: FC<Props> = ({
   const [isProcessing, setIsProcessing] = useState(false);
   const processingRef = useRef(false);
   const [pending, setPending] = useState<PendingSend | null>(null);
+  const [isCheckingPendingStatus, setIsCheckingPendingStatus] = useState(false);
   const [receipt, setReceipt] = useState<{ amount: number; currency: string; usd: number; reference: string; recipientId: string; duplicate: boolean } | null>(null);
+
+  // Once the server confirms the durable receipt, local-cache failures must not
+  // turn that success into an "uncertain" transfer. The server can repopulate
+  // local history on the next sync.
+  const completeTransfer = (data: any, intent: PendingSend) => {
+    const updatedSender: User = {
+      ...currentUser,
+      ...(data.sender || {}),
+      boostState: data.sender?.boostState || currentUser.boostState
+    };
+
+    try {
+      const allUsers = BoostPayStore.getUsers();
+      const sIdx = allUsers.findIndex(u => u.id === currentUser.id);
+      if (sIdx >= 0) allUsers[sIdx] = { ...allUsers[sIdx], ...data.sender };
+      const rIdx = allUsers.findIndex(u => u.id === intent.recipientId);
+      if (rIdx >= 0 && data.recipient) {
+        allUsers[rIdx] = { ...allUsers[rIdx], balance: data.recipient.balance, boostState: data.recipient.boostState };
+      }
+      BoostPayStore.saveUsers(allUsers);
+    } catch (cacheError) {
+      console.warn('Transfer is confirmed; user cache will be refreshed from the server.', cacheError);
+    }
+    try { if (data.sentTx) BoostPayStore.addTransactionRecord(data.sentTx); }
+    catch (cacheError) { console.warn('Transfer is confirmed; sent receipt will be refreshed from the server.', cacheError); }
+    try { if (data.recvTx) BoostPayStore.addTransactionRecord(data.recvTx); }
+    catch (cacheError) { console.warn('Transfer is confirmed; received receipt will be refreshed from the server.', cacheError); }
+    try { BoostPayStore.setCurrentUser(updatedSender); }
+    catch (cacheError) { console.warn('Transfer is confirmed; session cache will be refreshed from the server.', cacheError); }
+
+    const meta = data.sentTx?.transferIntent;
+    setReceipt({
+      amount: Number(meta?.entryAmount ?? intent.amount),
+      currency: String(meta?.currency ?? intent.currency),
+      usd: Number(data.sentTx?.amount || 0),
+      reference: String(data.sentTx?.id || ''),
+      recipientId: intent.recipientId,
+      duplicate: !!data.duplicate
+    });
+    try { localStorage.removeItem(pendingKey(currentUser.id)); } catch { /* best effort; server status can reconcile again */ }
+    setPending(null);
+    setStep('SUCCESS');
+    try { onSuccess(updatedSender); } catch (error) { console.warn('Transfer is confirmed; UI refresh will follow.', error); }
+  };
 
   // Reset state completely whenever modal is opened
   useEffect(() => {
@@ -60,8 +106,10 @@ export const P2PTransferModal: FC<Props> = ({
       setRecipientId(recipientPrefill ? recipientPrefill.userId : '');
       setAmount('');
       setError('');
+      setPendingStatusNotice('');
       setStep('INPUT');
       setIsProcessing(false);
+      setIsCheckingPendingStatus(false);
       setPending(readPending(currentUser.id));
       setReceipt(null);
     } else {
@@ -121,8 +169,6 @@ export const P2PTransferModal: FC<Props> = ({
     return null;
   };
 
-  if (!isOpen) return null;
-
   const isBoostActive = currentUser.boostState.isActive && !currentUser.boostState.isPaused;
   const inputRate = entryCode === 'USD' ? 1 : Number(currency?.rate || 0);
   const maxDecimals = Math.min(2, Math.max(0, currency?.decimals ?? 2));
@@ -130,10 +176,51 @@ export const P2PTransferModal: FC<Props> = ({
   const maxEntry = inputRate > 0 ? Math.floor((Number(currentUser.balance) * inputRate + 1e-9) * maxScale) / maxScale : 0;
   const previewUsd = inputRate > 0 && Number(amount) > 0 ? Math.round(Number(amount) / inputRate * 100) / 100 : null;
 
+  const handleCheckPendingStatus = async () => {
+    if (isCheckingPendingStatus || processingRef.current) return;
+    const intent = readPending(currentUser.id) || pending;
+    if (!intent) return;
+    setError('');
+    setPendingStatusNotice('');
+    setIsCheckingPendingStatus(true);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await fetch('/api/transfer/status', {
+        method: 'POST',
+        headers: BoostPayStore.authHeaders(),
+        body: JSON.stringify(intent),
+        signal: controller.signal
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.status === 'completed' && data?.success && data?.sender && data?.recipient && data?.sentTx && data?.recvTx) {
+        completeTransfer(data, intent);
+        return;
+      }
+      if (res.ok && data?.status === 'not_found') {
+        setPendingStatusNotice('No saved receipt was found for this reference. This status check did not send money. Check transaction history before retrying; Retry uses the same reference. Do not create a new payment.');
+        return;
+      }
+      setError((data?.error ? `${data.error} ` : '') + 'No payment was initiated by this status check. Try checking again later; do not create a new payment.');
+    } catch {
+      setError('Could not verify transfer status right now. This check did not send money. Check again later or review transaction history; do not create a new payment.');
+    } finally {
+      clearTimeout(timer);
+      setIsCheckingPendingStatus(false);
+    }
+  };
+
+  // Reconcile any saved intent as soon as the modal opens. This is read-only;
+  // it never sends or retries money on the user's behalf.
+  useEffect(() => {
+    if (!isOpen || !readPending(currentUser.id)) return;
+    void handleCheckPendingStatus();
+  }, [isOpen, currentUser.id]);
+
   const handleExecuteTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (processingRef.current) return;
-    setError(''); setLockNotice('');
+    if (processingRef.current || isCheckingPendingStatus) return;
+    setError(''); setPendingStatusNotice(''); setLockNotice('');
     // Never replace an unresolved intent with a fresh key, even after reload.
     let intent = readPending(currentUser.id) || pending;
     if (!intent) {
@@ -163,35 +250,29 @@ export const P2PTransferModal: FC<Props> = ({
     processingRef.current = true; setIsProcessing(true);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20000);
+    let shouldCheckStatus = false;
     try {
       const res = await fetch('/api/transfer', { method: 'POST', headers: BoostPayStore.authHeaders(), body: JSON.stringify(intent), signal: controller.signal });
       const data = await res.json().catch(() => null);
       if (res.ok && data?.success && data?.sender && data?.recipient && data?.sentTx && data?.recvTx) {
-        const allUsers = BoostPayStore.getUsers();
-        const sIdx = allUsers.findIndex(u => u.id === currentUser.id);
-        if (sIdx >= 0) allUsers[sIdx] = { ...allUsers[sIdx], ...data.sender };
-        const rIdx = allUsers.findIndex(u => u.id === intent!.recipientId);
-        if (rIdx >= 0) allUsers[rIdx] = { ...allUsers[rIdx], balance: data.recipient.balance, boostState: data.recipient.boostState };
-        BoostPayStore.saveUsers(allUsers);
-        if (data.sentTx) BoostPayStore.addTransactionRecord(data.sentTx);
-        if (data.recvTx) BoostPayStore.addTransactionRecord(data.recvTx);
-        const updatedSender: User = { ...currentUser, ...data.sender, boostState: data.sender.boostState || currentUser.boostState };
-        BoostPayStore.setCurrentUser(updatedSender);
-        const meta = data.sentTx.transferIntent;
-        setReceipt({ amount: Number(meta?.entryAmount ?? intent.amount), currency: String(meta?.currency ?? intent.currency), usd: Number(data.sentTx.amount), reference: String(data.sentTx.id || ''), recipientId: intent.recipientId, duplicate: !!data.duplicate });
-        localStorage.removeItem(pendingKey(currentUser.id)); setPending(null);
-        setStep('SUCCESS'); onSuccess(updatedSender); return;
+        completeTransfer(data, intent!);
+        return;
       }
       if (data?.transferNotExecuted === true) {
-        localStorage.removeItem(pendingKey(currentUser.id)); setPending(null);
+        try { localStorage.removeItem(pendingKey(currentUser.id)); } catch { /* best effort cleanup */ }
+        setPending(null);
+        setPendingStatusNotice('');
         setError(data.error || 'Transfer was not sent. Please review and try again.');
         if (/exchange rate|currency changed/i.test(String(data.error || ''))) void reloadCurrency();
       } else {
-        setError((data?.error ? `${data.error} ` : '') + 'Transfer status is uncertain. Check history or retry this same transfer; do not send it again as a new payment.');
+        setError((data?.error ? `${data.error} ` : '') + 'Transfer status is uncertain. Checking the saved reference now; do not create a new payment.');
+        shouldCheckStatus = true;
       }
     } catch {
-      setError('Transfer status is uncertain. Check transaction history or retry this same transfer. Do not create a new payment.');
+      setError('Transfer status is uncertain. Checking the saved reference now; do not create a new payment.');
+      shouldCheckStatus = true;
     } finally { clearTimeout(timer); processingRef.current = false; setIsProcessing(false); }
+    if (shouldCheckStatus) void handleCheckPendingStatus();
     return;
     // Local fallback removed for security (server authoritative only)
     // const allUsers = BoostPayStore.getUsers();
@@ -218,6 +299,8 @@ export const P2PTransferModal: FC<Props> = ({
     // (removed for security: local balance manipulation bypass)
   };
 
+  if (!isOpen) return null;
+
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/85 backdrop-blur-sm p-0 sm:p-4 animate-in fade-in duration-200">
       <div className="relative w-full max-w-md rounded-t-3xl sm:rounded-3xl border border-zinc-800 bg-zinc-950 p-6 shadow-2xl text-zinc-100 max-h-[92vh] overflow-y-auto">
@@ -243,7 +326,19 @@ export const P2PTransferModal: FC<Props> = ({
         {/* Step 1: Clean Input Form */}
         {step === 'INPUT' && (
           <form onSubmit={handleExecuteTransfer} className="space-y-4">
-            {pending && <div role="status" className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">Unconfirmed transfer: {pending.amount} {pending.currency} to User #{pending.recipientId}. Check history or use Retry to safely resolve the same transfer. Do not create a new payment.</div>}
+            {pending && (
+              <div role="status" className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200 space-y-2">
+                <p>Unconfirmed transfer: {pending.amount} {pending.currency} to User #{pending.recipientId}. Check the saved transfer status first; do not create a new payment.</p>
+                <button
+                  type="button"
+                  onClick={handleCheckPendingStatus}
+                  disabled={isCheckingPendingStatus || isProcessing}
+                  className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-1.5 font-semibold text-amber-100 hover:bg-amber-400/20 disabled:opacity-50"
+                >
+                  {isCheckingPendingStatus ? 'Checking status…' : 'Check status (read-only)'}
+                </button>
+              </div>
+            )}
             {/* Send-to-refer rule (set by admin) — shown only when it exists */}
             {ruleMode !== 'off' && (
               <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.06] p-3 text-[11px] leading-relaxed text-emerald-200">
@@ -339,12 +434,17 @@ export const P2PTransferModal: FC<Props> = ({
                 {error}
               </p>
             )}
+            {pendingStatusNotice && (
+              <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-200">
+                {pendingStatusNotice}
+              </p>
+            )}
 
             <button
               type="submit"
-              disabled={(!pending && isBoostActive) || isProcessing}
+              disabled={(!pending && isBoostActive) || isProcessing || isCheckingPendingStatus}
               className={`w-full rounded-xl py-3 text-xs font-bold transition flex items-center justify-center gap-1.5 shadow-lg cursor-pointer ${
-                (!pending && isBoostActive) || isProcessing
+                (!pending && isBoostActive) || isProcessing || isCheckingPendingStatus
                   ? 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
                   : 'bg-amber-500 text-zinc-950 hover:bg-amber-400 shadow-amber-500/20'
               }`}

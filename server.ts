@@ -3573,6 +3573,12 @@ function idempotencyKeyForTransfer(senderId: string, body: any): string {
   const minute = Math.floor(Date.now()/60000);
   return `xfer:${senderId}:${r}:${currency}:${a}:${minute}`;
 }
+function transferFingerprint(body: any, version2: boolean): string {
+  const amount = Number(body?.amount);
+  const currency = String(body?.currency || 'USD').toUpperCase();
+  const expectedRate = body?.expectedRate === undefined ? null : Number(body.expectedRate);
+  return JSON.stringify([String(body?.recipientId || ''), amount, currency, version2 ? expectedRate : null]);
+}
 // Global IP blacklist for repeated offenders (10x over limit) + persistent admin blocks
 const ipBlacklist = new Map<string, number>();
 function isIpPersistentlyBlocked(ip: string): { blocked:boolean; until?:number; reason?:string } {
@@ -7175,6 +7181,62 @@ async function startServer() {
     }
   });
 
+  // Read-only reconciliation for a saved P2P intent. This endpoint never moves funds;
+  // it only confirms a durable receipt after a client loses the original response.
+  app.post('/api/transfer/status', rateLimit(30), async (req: any, res) => {
+    const senderId = String(req.authUserId || '');
+    const body = req.body || {};
+    const explicitKey = String(body.idempotencyKey || body.idempotency_key || '').trim();
+    const recipientId = String(body.recipientId || '').trim();
+    const rawAmount = String(body.amount ?? '').trim();
+    const amount = Number(body.amount);
+    const expectedRate = Number(body.expectedRate);
+
+    res.setHeader('Cache-Control', 'no-store');
+    if (!senderId || String(body.senderId || '') !== senderId) {
+      return res.status(403).json({ status: 'unavailable', error: 'This pending transfer does not belong to the signed-in account.' });
+    }
+    if (body.transferVersion !== 2 || !/^[A-Za-z0-9_-]{8,128}$/.test(explicitKey)
+      || !recipientId || recipientId === senderId
+      || !/^\d+(\.\d{1,2})?$/.test(rawAmount) || !Number.isFinite(amount) || amount <= 0
+      || !Number.isFinite(expectedRate) || expectedRate <= 0) {
+      return res.status(400).json({ status: 'unavailable', error: 'The saved transfer reference is invalid.' });
+    }
+
+    try {
+      const result = await withTransferLock(senderId, async () => {
+        if (DATABASE_URL && (!pgPool || (!pgStatus.connected && !(await pingPostgres()).ok))) {
+          return { status: 'unavailable' };
+        }
+        const db = readDb();
+        const prior = db.p2pReceipts?.[idempotencyKeyForTransfer(senderId, body)];
+        if (!prior) return { status: 'not_found' };
+        if (prior.fingerprint !== transferFingerprint(body, true)) return { status: 'conflict' };
+
+        const sender = (db.users || []).find((u: any) => String(u.id) === senderId);
+        const recipient = (db.users || []).find((u: any) => String(u.id) === String(prior.recipientId));
+        if (!sender || !recipient || !prior.sentTx || !prior.recvTx) return { status: 'unavailable' };
+
+        return {
+          status: 'completed', success: true, duplicate: true,
+          sender: publicUser(sender), recipient: publicUser(recipient),
+          sentTx: prior.sentTx, recvTx: prior.recvTx
+        };
+      });
+
+      if (result.status === 'unavailable') {
+        return res.status(503).json({ status: 'unavailable', error: 'Could not verify transfer status. No new payment was sent.' });
+      }
+      if (result.status === 'conflict') {
+        return res.status(409).json({ status: 'conflict', error: 'This transfer reference does not match the saved amount and recipient.' });
+      }
+      return res.json(result);
+    } catch (err: any) {
+      console.warn('[transfer-status] lookup failed:', err?.message || err);
+      return res.status(503).json({ status: 'unavailable', error: 'Could not verify transfer status. No new payment was sent.' });
+    }
+  });
+
   // 7b. Server-Authoritative Instant P2P Transfer with SMS Notifications
   app.post('/api/transfer', rateLimit(8), async (req: any, res) => {
     // Preserve the exact intent. A v2 client uses one key per deliberate transfer;
@@ -7188,7 +7250,7 @@ async function startServer() {
     const entryCode = String(req.body?.currency || 'USD').toUpperCase();
     const entryInput = Number(req.body?.amount);
     const expectedRate = req.body?.expectedRate === undefined ? null : Number(req.body.expectedRate);
-    const intentFingerprint = JSON.stringify([String(req.body?.recipientId || ''), entryInput, entryCode, v2 ? expectedRate : null]);
+    const intentFingerprint = transferFingerprint(req.body, v2);
     let rawAmount = req.body?.amount;
     // Reject client trying to set balance directly
     if (req.body?.balance !== undefined || req.body?.creditAmount !== undefined || req.body?.lifetimeProfit !== undefined) {
