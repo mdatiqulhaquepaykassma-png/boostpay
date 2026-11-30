@@ -4,6 +4,7 @@ import { formatGlobalMoney } from '../lib/currency';
 import { formatTransferAmount, getTransferIntent } from '../utils/transferIntent';
 
 const STORAGE_USERS = 'boostpay_users_v4';
+const STORAGE_LEGACY_USERS = 'boostpay_users';
 const STORAGE_CURRENT_USER = 'boostpay_current_user_v4';
 const STORAGE_CURRENT_USER_ID = 'boostpay_current_user_id_v4';
 const STORAGE_AUTH_TOKEN = 'boostpay_auth_token_v1';
@@ -222,8 +223,7 @@ export class BoostPayStore {
           }
 
           const mergedUsers = Array.from(mergedMap.values());
-          localStorage.setItem(STORAGE_USERS, JSON.stringify(mergedUsers));
-          localStorage.setItem('boostpay_users', JSON.stringify(mergedUsers));
+          this.persistUsersCache(mergedUsers);
 
           if (needsPushToServer) {
             setTimeout(() => this.pushToServer(), 300);
@@ -305,7 +305,7 @@ export class BoostPayStore {
           const idx = users.findIndex(u => String(u.id) === String(data.me.id));
           if (idx >= 0) {
             users[idx] = { ...users[idx], ...data.me };
-            localStorage.setItem(STORAGE_USERS, JSON.stringify(users));
+            this.persistUsersCache(users);
             this.setCurrentUser({ ...(this.getCurrentUser() || ({} as any)), ...data.me } as any);
           }
         }
@@ -429,8 +429,7 @@ export class BoostPayStore {
             const local = locals.find((l: User) => l.id === u.id);
             return this.mergeServerUser(u, local || null);
           });
-          localStorage.setItem(STORAGE_USERS, JSON.stringify(merged));
-          localStorage.setItem('boostpay_users', JSON.stringify(merged));
+          this.persistUsersCache(merged);
           return merged;
         }
       }
@@ -1190,11 +1189,74 @@ export class BoostPayStore {
     };
   }
 
-  static getUsers(): User[] {
-    const raw = localStorage.getItem(STORAGE_USERS) || localStorage.getItem('boostpay_users');
-    if (!raw) return [];
+  /**
+   * Persist one copy of the user directory. The old `boostpay_users` key held a
+   * second full copy of the same data, which could push localStorage over quota.
+   * Remove that legacy copy before writing v4; migrate legacy-only installs safely.
+   */
+  private static persistUsersCache(users: User[]): void {
+    const json = JSON.stringify(users);
+    let legacyRaw: string | null = null;
+    let hasPrimary = false;
+
     try {
-      const parsed: User[] = JSON.parse(raw);
+      hasPrimary = localStorage.getItem(STORAGE_USERS) !== null;
+      legacyRaw = localStorage.getItem(STORAGE_LEGACY_USERS);
+      if (legacyRaw !== null) localStorage.removeItem(STORAGE_LEGACY_USERS);
+    } catch {
+      // The guarded write below will handle unavailable or restricted storage.
+    }
+
+    try {
+      localStorage.setItem(STORAGE_USERS, json);
+      try { localStorage.removeItem(STORAGE_LEGACY_USERS); } catch { /* best effort cleanup */ }
+    } catch (error) {
+      // If this was a legacy-only install and the migration failed, keep its old
+      // copy rather than throwing away the only cached directory.
+      if (!hasPrimary && legacyRaw !== null) {
+        try {
+          if (localStorage.getItem(STORAGE_USERS) === null) {
+            localStorage.setItem(STORAGE_LEGACY_USERS, legacyRaw);
+          }
+        } catch { /* best effort recovery */ }
+      }
+
+      const storageError = error as { name?: string; code?: number } | null;
+      const isQuotaExceeded = storageError?.name === 'QuotaExceededError'
+        || storageError?.name === 'NS_ERROR_DOM_QUOTA_REACHED'
+        || storageError?.code === 22
+        || storageError?.code === 1014;
+      if (isQuotaExceeded) {
+        console.warn('Browser storage is full; the user directory remains available from the server.');
+        return;
+      }
+      throw error;
+    }
+  }
+
+  static getUsers(): User[] {
+    const primaryRaw = localStorage.getItem(STORAGE_USERS);
+    const legacyRaw = localStorage.getItem(STORAGE_LEGACY_USERS);
+    let raw = primaryRaw || legacyRaw;
+    let fromLegacy = !primaryRaw;
+
+    if (!raw) {
+      if (legacyRaw !== null) {
+        try { localStorage.removeItem(STORAGE_LEGACY_USERS); } catch { /* best effort cleanup */ }
+      }
+      return [];
+    }
+
+    try {
+      let parsed: User[];
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        // If v4 was corrupted, the old copy may still be recoverable.
+        if (!legacyRaw || fromLegacy) return [];
+        parsed = JSON.parse(legacyRaw);
+        fromLegacy = true;
+      }
       if (!Array.isArray(parsed)) return [];
       let needsSave = false;
       const migrated = parsed.map(u => {
@@ -1204,9 +1266,11 @@ export class BoostPayStore {
         }
         return u;
       });
-      if (needsSave) {
-        localStorage.setItem(STORAGE_USERS, JSON.stringify(migrated));
-        localStorage.setItem('boostpay_users', JSON.stringify(migrated));
+      if (needsSave || fromLegacy) {
+        this.persistUsersCache(migrated);
+      } else if (legacyRaw !== null) {
+        // v4 is authoritative; discard the duplicate legacy directory to reclaim quota.
+        try { localStorage.removeItem(STORAGE_LEGACY_USERS); } catch { /* best effort cleanup */ }
       }
       return migrated;
     } catch {
@@ -1215,11 +1279,7 @@ export class BoostPayStore {
   }
 
   static saveUsers(users: User[]): void {
-    const json = JSON.stringify(users);
-    localStorage.setItem(STORAGE_USERS, json);
-    // The legacy key is only kept alive for installs that still read it — writing it
-    // on every save doubled the storage cost of every update.
-    try { if (localStorage.getItem('boostpay_users') !== null) localStorage.setItem('boostpay_users', json); } catch { /* private mode */ }
+    this.persistUsersCache(users);
     this.scheduleSync();
   }
 
@@ -1316,8 +1376,7 @@ export class BoostPayStore {
       } else {
         users.push(cleanUser as any);
       }
-      localStorage.setItem(STORAGE_USERS, JSON.stringify(users));
-      localStorage.setItem('boostpay_users', JSON.stringify(users));
+      this.persistUsersCache(users);
     }
   }
 
@@ -1458,7 +1517,7 @@ export class BoostPayStore {
           } else {
             users.push(freshUser);
           }
-          localStorage.setItem(STORAGE_USERS, JSON.stringify(users));
+          this.persistUsersCache(users);
 
           // If this is current user, update session
           const curId = localStorage.getItem(STORAGE_CURRENT_USER_ID);
@@ -1679,7 +1738,7 @@ export class BoostPayStore {
     } else {
       users.push(user);
     }
-    localStorage.setItem(STORAGE_USERS, JSON.stringify(users));
+    this.persistUsersCache(users);
     const curId = localStorage.getItem(STORAGE_CURRENT_USER_ID);
     if (curId === user.id) {
       this.setCurrentUser(user);
@@ -2014,7 +2073,7 @@ export class BoostPayStore {
     } else {
       users.push(merged);
     }
-    localStorage.setItem(STORAGE_USERS, JSON.stringify(users));
+    this.persistUsersCache(users);
     const curId = localStorage.getItem(STORAGE_CURRENT_USER_ID);
     if (curId === String(serverUser.id)) {
       const cur = this.getCurrentUser();

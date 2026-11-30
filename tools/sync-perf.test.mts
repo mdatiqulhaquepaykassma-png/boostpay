@@ -6,7 +6,15 @@
 const store = new Map<string, string>();
 (globalThis as any).localStorage = {
   getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
-  setItem: (k: string, v: string) => { store.set(k, v); writes.set(k, (writes.get(k) || 0) + 1); },
+  setItem: (k: string, v: string) => {
+    if (k === 'boostpay_users') {
+      const error = new Error(`Setting the value of '${k}' exceeded the quota`);
+      (error as any).name = 'QuotaExceededError';
+      throw error;
+    }
+    store.set(k, v);
+    writes.set(k, (writes.get(k) || 0) + 1);
+  },
   removeItem: (k: string) => { store.delete(k); },
   clear: () => store.clear()
 };
@@ -32,8 +40,10 @@ localStorage.setItem('boostpay_transactions_v4', JSON.stringify(txs));
 localStorage.setItem('boostpay_notifications_v4', JSON.stringify(notifs));
 localStorage.setItem('boostpay_current_user_v4', JSON.stringify({ id: 'U1', email: 'u1@gmail.com', balance: 5, boostState: { isActive: false } }));
 localStorage.setItem('boostpay_users_v4', JSON.stringify([{ id: 'U1', email: 'u1@gmail.com', balance: 10 }, { id: 'U2', email: 'u2@gmail.com', balance: 10 }]));
+// Simulate an old install that still has the duplicate legacy directory.
+// Writes to this key deliberately throw the same quota error seen in production.
+store.set('boostpay_users', JSON.stringify([{ id: 'U1' }]));
 // simulate the exact post-send sequence the transfer modal runs
-localStorage.setItem('boostpay_users', JSON.stringify([{ id: 'U1' }])); // legacy key already in use → must stay in sync
 
 let pass = 0, fail = 0;
 const ck = (n: string, ok: boolean, x = '') => { ok ? pass++ : fail++; console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${n}${x ? ' — ' + x : ''}`); };
@@ -62,7 +72,7 @@ ck('sync payload still carries the newest transaction', true, '');
 
 console.log('\n[3] write cost');
 ck('users written once, not twice per save', (writes.get('boostpay_users_v4') || 0) <= 3, `${writes.get('boostpay_users_v4')} writes`);
-ck('legacy users key stays in sync when it already exists', (writes.get('boostpay_users') || 0) >= 1);
+ck('legacy duplicate removed and never rewritten', !store.has('boostpay_users') && (writes.get('boostpay_users') || 0) === 0);
 const readStart = Date.now();
 for (let i = 0; i < 200; i++) BoostPayStore.getTransactions();
 ck('getTransactions() is memoised (200 reads < 50 ms)', Date.now() - readStart < 50, `${Date.now() - readStart} ms`);
@@ -73,6 +83,14 @@ console.log('\n[4] trailing change while a sync is in flight');
 BoostPayStore.saveUsers(BoostPayStore.getUsers());
 await new Promise((r) => setTimeout(r, 2200));
 ck('a later change gets its own (single) upload', calls.filter((c) => c.url.includes('/api/sync')).length === 2, `${calls.filter((c) => c.url.includes('/api/sync')).length} total`);
+
+console.log('\n[5] migrate a legacy-only user cache');
+store.delete('boostpay_users_v4');
+store.set('boostpay_users', JSON.stringify([{ id: 'LEGACY-ONLY', balance: 5 }]));
+const legacyUsers = BoostPayStore.getUsers();
+const v4Users = JSON.parse(store.get('boostpay_users_v4') || '[]');
+ck('legacy directory copied into v4', legacyUsers[0]?.id === 'LEGACY-ONLY' && v4Users[0]?.id === 'LEGACY-ONLY');
+ck('legacy key removed after migration', !store.has('boostpay_users'));
 
 console.log(`\nRESULT ${pass} pass / ${fail} fail`);
 process.exit(fail ? 1 : 0);
