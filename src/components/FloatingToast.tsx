@@ -1,7 +1,8 @@
 import { FC, useEffect, useState } from 'react';
-import { ArrowDownLeft, X, ExternalLink, Sparkles, ShieldCheck, MessageSquare } from 'lucide-react';
+import { ArrowDownLeft, ArrowUpRight, X, ExternalLink, Sparkles, ShieldCheck, MessageSquare } from 'lucide-react';
 import { ToastData } from '../services/store';
 import { useCurrency } from '../lib/currency';
+import { formatTransferAmount, getTransferIntent } from '../utils/transferIntent';
 
 interface ToastItemProps {
   toast: ToastData;
@@ -34,8 +35,10 @@ const ToastItem: FC<ToastItemProps> = ({ toast, onDismiss, onViewInbox, onOpenCh
   }, [toast.id, toast.type, onDismiss]);
 
   const isCredit = toast.type === 'TRANSFER_RECEIVED';
+  const isDebit = toast.type === 'TRANSFER_SENT';
   const isYield = toast.type === 'YIELD_REWARD';
   const isChat = toast.type === 'CHAT_MESSAGE';
+  const transferIntent = getTransferIntent(toast);
 
   return (
     <div
@@ -43,6 +46,8 @@ const ToastItem: FC<ToastItemProps> = ({ toast, onDismiss, onViewInbox, onOpenCh
       className={`relative overflow-hidden w-full rounded-2xl border bg-zinc-900/95 p-3.5 shadow-2xl backdrop-blur-md transition-all duration-300 ${
         isChat
           ? 'border-amber-500/40 hover:border-amber-500/60 shadow-amber-500/10'
+          : isDebit
+          ? 'border-rose-500/30 hover:border-rose-500/50'
           : 'border-emerald-500/30 hover:border-emerald-500/50'
       }`}
     >
@@ -53,6 +58,8 @@ const ToastItem: FC<ToastItemProps> = ({ toast, onDismiss, onViewInbox, onOpenCh
             ? 'border-amber-500/30 bg-amber-500/15 text-amber-400'
             : isCredit
             ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-400'
+            : isDebit
+            ? 'border-rose-500/30 bg-rose-500/15 text-rose-400'
             : isYield
             ? 'border-amber-500/30 bg-amber-500/15 text-amber-400'
             : 'border-sky-500/30 bg-sky-500/15 text-sky-400'
@@ -61,6 +68,8 @@ const ToastItem: FC<ToastItemProps> = ({ toast, onDismiss, onViewInbox, onOpenCh
             <MessageSquare className="h-5 w-5 text-amber-400 stroke-[2.2]" />
           ) : isCredit ? (
             <ArrowDownLeft className="h-5 w-5 stroke-[2.5]" />
+          ) : isDebit ? (
+            <ArrowUpRight className="h-5 w-5 stroke-[2.5]" />
           ) : isYield ? (
             <Sparkles className="h-5 w-5 text-amber-400 stroke-[2.2]" />
           ) : (
@@ -72,13 +81,13 @@ const ToastItem: FC<ToastItemProps> = ({ toast, onDismiss, onViewInbox, onOpenCh
         <div className="flex-1 min-w-0 pr-1">
           <div className="flex items-center justify-between gap-2">
             <span className={`text-[11px] font-semibold tracking-wider uppercase font-mono ${
-              isChat ? 'text-amber-400' : 'text-emerald-400/90'
+              isChat ? 'text-amber-400' : isDebit ? 'text-rose-400/90' : 'text-emerald-400/90'
             }`}>
-              {isChat ? toast.title : isCredit ? 'P2P Transfer Received' : isYield ? 'Yield Reward' : toast.title}
+              {isChat ? toast.title : isCredit ? 'P2P Transfer Received' : isDebit ? 'P2P Transfer Sent' : isYield ? 'Yield Reward' : toast.title}
             </span>
             {toast.amount !== undefined && (
-              <span className="font-mono font-bold text-sm text-emerald-400 tabular-nums">
-                +{price(Number(toast.amount))}
+              <span className={`font-mono font-bold text-sm tabular-nums ${isDebit ? 'text-rose-400' : 'text-emerald-400'}`}>
+                {isDebit ? '-' : '+'}{transferIntent ? formatTransferAmount(transferIntent) : price(Number(toast.amount))}
               </span>
             )}
           </div>

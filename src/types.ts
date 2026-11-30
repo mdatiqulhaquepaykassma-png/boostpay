@@ -33,6 +33,16 @@ export type BoostState = User['boostState'];
 
 export type TransactionType = 'REWARD' | 'TRANSFER_SENT' | 'TRANSFER_RECEIVED' | 'ADMIN_CREDIT' | 'ADMIN_DEBIT' | 'REFERRAL_COMMISSION' | 'AGENT_TRANSFER_SENT' | 'AGENT_TRANSFER_RECEIVED';
 
+/** Server-authoritative P2P send-time quote. The ledger amount remains USD. */
+export interface TransferIntent {
+  entryAmount: number;
+  currency: string;
+  /** USD-to-entry-currency quote used for this transfer. */
+  rate: number;
+  /** Locked USD debit/credit, duplicated from the ledger amount for clarity. */
+  usdAmount?: number;
+}
+
 export interface Transaction {
   id: string;
   userId: string;
@@ -46,6 +56,8 @@ export interface Transaction {
   agentId?: string;
   notes?: string;
   conversationId?: string;
+  /** Stable sender-entered amount/currency and server-side quote for P2P rows. */
+  transferIntent?: TransferIntent;
   metadata?: Record<string, any>;
 }
 
@@ -166,6 +178,7 @@ export interface InboxNotification {
     recipientId?: string;
     balanceAfter?: number;
     notes?: string;
+    transferIntent?: TransferIntent;
   };
 }
 

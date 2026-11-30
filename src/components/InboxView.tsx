@@ -15,6 +15,7 @@ import {
 import { BoostPayStore, copyToClipboard } from '../services/store';
 import { InboxNotification, NotificationType } from '../types';
 import { useCurrency } from '../lib/currency';
+import { formatTransferAmount, getTransferIntent } from '../utils/transferIntent';
 
 interface Props {
   userId: string;
@@ -232,6 +233,7 @@ export const InboxView: FC<Props> = ({ userId }) => {
             const isCredit = notif.type === 'TRANSFER_RECEIVED';
             const isDebit = notif.type === 'TRANSFER_SENT';
             const isYield = notif.type === 'YIELD_REWARD';
+            const transferIntent = getTransferIntent(notif);
 
             return (
               <div
@@ -305,7 +307,7 @@ export const InboxView: FC<Props> = ({ userId }) => {
                         }`}
                       >
                         {isCredit || isYield ? '+' : isDebit ? '-' : ''}
-                        {price(notif.amount)}
+                        {transferIntent ? formatTransferAmount(transferIntent) : price(notif.amount)}
                       </span>
                     )}
 

@@ -19,6 +19,7 @@ import { BoostPayStore, copyToClipboard } from '../services/store';
 import { formatPrecisionAmount } from '../utils/format';
 import { useCurrency } from '../lib/currency';
 import { getTransactionPartyIds } from '../utils/transactionParties';
+import { formatLockedUsdAmount, formatTransferAmount, formatTransferRate, getTransferIntent } from '../utils/transferIntent';
 
 interface Props {
   transactions: Transaction[];
@@ -56,6 +57,7 @@ export const PaginatedTransactionsView: FC<Props> = memo(({ transactions: initia
   const [currentPage, setCurrentPage] = useState(1);
   const [selectedTx, setSelectedTx] = useState<Transaction | null>(null);
   const selectedTxPartyIds = selectedTx ? getTransactionPartyIds(selectedTx) : null;
+  const selectedTxTransferIntent = selectedTx ? getTransferIntent(selectedTx) : null;
   const [copiedTxId, setCopiedTxId] = useState<string | null>(null);
 
   const pageSize = 8;
@@ -329,6 +331,7 @@ export const PaginatedTransactionsView: FC<Props> = memo(({ transactions: initia
             paginatedList.map((tx) => {
               const cfg = getTxConfig(tx);
               const Icon = cfg.icon;
+              const transferIntent = getTransferIntent(tx);
               return (
                 <div
                   key={tx.id}
@@ -372,10 +375,12 @@ export const PaginatedTransactionsView: FC<Props> = memo(({ transactions: initia
                   {/* Formatted Amount */}
                   <div className="text-right shrink-0 font-mono">
                     <span className={`text-xs sm:text-sm font-bold ${cfg.amountColor}`}>
-                      {cfg.amountSign}{price(tx.amount)}
+                      {cfg.amountSign}{transferIntent ? formatTransferAmount(transferIntent) : price(tx.amount)}
                     </span>
                     <span className="text-[9px] text-zinc-500 block font-sans">
-                      {currency && currency.code !== 'USD' ? `$${formatPrecisionAmount(tx.amount, 8)} USD` : 'USD'}
+                      {transferIntent
+                        ? `$${formatLockedUsdAmount(transferIntent.usdAmount ?? Number(tx.amount))} USD at send`
+                        : currency && currency.code !== 'USD' ? `$${formatPrecisionAmount(tx.amount, 8)} USD` : 'USD'}
                     </span>
                   </div>
                 </div>
@@ -458,7 +463,7 @@ export const PaginatedTransactionsView: FC<Props> = memo(({ transactions: initia
               <div className="flex justify-between py-1 border-b border-zinc-800/60">
                 <span className="text-zinc-500">Amount:</span>
                 <span className={`text-base font-bold ${getTxConfig(selectedTx).amountColor}`}>
-                  {getTxConfig(selectedTx).amountSign}{price(selectedTx.amount)}
+                  {getTxConfig(selectedTx).amountSign}{selectedTxTransferIntent ? formatTransferAmount(selectedTxTransferIntent) : price(selectedTx.amount)}
                 </span>
               </div>
               <div className="flex justify-between py-1 border-b border-zinc-800/60 items-center">
@@ -483,6 +488,18 @@ export const PaginatedTransactionsView: FC<Props> = memo(({ transactions: initia
                 <span className="text-zinc-500">Timestamp:</span>
                 <span className="text-zinc-200">{new Date(selectedTx.timestamp).toLocaleString()}</span>
               </div>
+              {selectedTxTransferIntent && (
+                <>
+                  <div className="flex justify-between py-1 border-b border-zinc-800/60">
+                    <span className="text-zinc-500">USD ledger amount:</span>
+                    <span className="text-zinc-200">${formatLockedUsdAmount(selectedTxTransferIntent.usdAmount ?? Number(selectedTx.amount))} USD</span>
+                  </div>
+                  <div className="flex justify-between py-1 border-b border-zinc-800/60">
+                    <span className="text-zinc-500">Send-time quote:</span>
+                    <span className="text-zinc-200">{formatTransferRate(selectedTxTransferIntent)}</span>
+                  </div>
+                </>
+              )}
               {(selectedTx as any).boostStartAt && (
                 <div className="flex justify-between py-1 border-b border-zinc-800/60">
                   <span className="text-zinc-500">Boost Start:</span>

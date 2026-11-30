@@ -36,9 +36,9 @@ type Ctx = {
    */
   price: (usd: number, maxDecimals?: number) => string;
   /**
-   * Notification / toast bodies are written by the server in USD ("$12.50 has been
-   * credited…"). This rewrites the dollar figures inside that text into the display
-   * currency, so the inbox reads correctly end to end. USD leaves the text as-is.
+   * Rewrites dollar-denominated wallet/balance figures in notification text into
+   * the display currency. P2P face amounts carry an explicit currency code and are
+   * not dollar-prefixed, so their send-time values remain unchanged.
    */
   text: (message: string) => string;
   /** Rate line under a converted amount. */

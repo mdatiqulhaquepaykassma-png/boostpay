@@ -5,7 +5,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 assert (ROOT / 'node_modules' / '.bin' / 'tsx').exists(), 'Run npm ci first'
 with tempfile.TemporaryDirectory(prefix='boostpay-p2p-test-', dir='/home/user') as directory:
     root = pathlib.Path(directory)
-    for name in ('server.ts','currency-data.ts','payments.ts','sms-parse.ts','payout-queue.ts','agent-contacts.ts','community-channels.ts','package.json'):
+    for name in ('server.ts','currency-data.ts','payments.ts','admin-money-flow.ts','admin-user-referrals.ts','withdrawal-policy.ts','withdrawable-balance.ts','sms-parse.ts','payout-queue.ts','agent-contacts.ts','community-channels.ts','package.json'):
         shutil.copy2(ROOT / name, root / name)
     (root/'node_modules').symlink_to(ROOT/'node_modules', target_is_directory=True)
     (root/'data').mkdir()
@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix='boostpay-p2p-test-', dir='/home/user') 
             try:
                 with urllib.request.urlopen(base+'/api/health',timeout=.2): return proc
             except Exception:
-                if proc.poll() is not None: raise RuntimeError('Sandbox server failed to start')
+                if proc.poll() is not None: raise RuntimeError('Sandbox server failed to start:\n'+(root/'server.log').read_text()[-8000:])
                 time.sleep(.1)
         raise RuntimeError('Sandbox server did not start')
     def stop(proc):
@@ -45,8 +45,25 @@ with tempfile.TemporaryDirectory(prefix='boostpay-p2p-test-', dir='/home/user') 
         status,login=request('/api/users/login',{'email':'sandboxsender@gmail.com','password':'sandboxpass'});assert status==200,login;token=login['token']
         def send(payload): return request('/api/transfer',payload,token)
         def choose(code): assert request('/api/user/currency',{'code':code},token)[0]==200
-        first={'senderId':'1','recipientId':'2','amount':120,'currency':'BDT','expectedRate':120,'idempotencyKey':'test-intent-00001','transferVersion':2}
+        first={'senderId':'1','recipientId':'2','amount':120,'currency':'BDT','expectedRate':120,'usdAmount':999999,'idempotencyKey':'test-intent-00001','transferVersion':2}
         status,result=send(first);assert status==200 and result['sentTx']['amount']==1 and result['sender']['balance']==99 and result['recipient']['balance']==1
+        locked={'entryAmount':120,'currency':'BDT','rate':120,'usdAmount':1}
+        assert result['sentTx'].get('transferIntent')==locked and result['recvTx'].get('transferIntent')==locked
+        status,sender_notifs=request('/api/notifications/1',token=token);assert status==200
+        sender_notif=next(n for n in sender_notifs if n.get('referenceId')==result['sentTx']['id'])
+        assert sender_notif['amount']==1 and sender_notif['metadata']['transferIntent']==locked and '120.00 BDT' in sender_notif['message']
+        status,recipient_login=request('/api/users/login',{'email':'sandboxreceiver@gmail.com','password':'sandboxpass'});assert status==200,recipient_login;recipient_token=recipient_login['token']
+        status,recipient_notifs=request('/api/notifications/2',token=recipient_token);assert status==200
+        recipient_notif=next(n for n in recipient_notifs if n.get('referenceId')==result['recvTx']['id'])
+        assert recipient_notif['amount']==1 and recipient_notif['metadata']['transferIntent']==locked and '120.00 BDT' in recipient_notif['message']
+        tampered_intent={'entryAmount':999,'currency':'USD','rate':1,'usdAmount':999}
+        tampered_tx={**result['recvTx'],'amount':999,'transferIntent':tampered_intent}
+        tampered_notif={**recipient_notif,'amount':999,'message':'999.00 USD','metadata':{**recipient_notif['metadata'],'transferIntent':tampered_intent}}
+        status,_=request('/api/sync',{'transactions':[tampered_tx],'notifications':[tampered_notif]},recipient_token);assert status==200
+        status,recipient_state=request('/api/users/2',token=recipient_token);assert status==200
+        saved_recv=next(t for t in recipient_state['transactions'] if t.get('id')==result['recvTx']['id'])
+        saved_notif=next(n for n in recipient_state['notifications'] if n.get('id')==recipient_notif['id'])
+        assert saved_recv['amount']==1 and saved_recv['transferIntent']==locked and saved_notif['metadata']['transferIntent']==locked
         choose('USD');status,result=send(first);assert status==200 and result.get('duplicate') and result['sender']['balance']==99
         status,result=send({**first,'amount':240});assert status==409 and result.get('duplicate')
         status,result=send({**first,'amount':2,'currency':'USD','expectedRate':1,'idempotencyKey':'test-intent-00002'});assert status==200 and result['sender']['balance']==97
@@ -58,14 +75,33 @@ with tempfile.TemporaryDirectory(prefix='boostpay-p2p-test-', dir='/home/user') 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool: answers=list(pool.map(send,[con,con]))
         assert all(status==200 for status,_ in answers) and sum(bool(x.get('duplicate')) for _,x in answers)==1
         assert all(x['sender']['balance']==95 for _,x in answers)
-        stop(proc);proc=boot()
+        stop(proc)
+        file = root/'data'/'boostpay_db.json'
+        doc = json.loads(file.read_text())
+        doc['currencyConfig']['manualRates']['BDT']=140
+        doc['fxCache']['rates']['BDT']=140
+        file.write_text(json.dumps(doc))
+        proc=boot()
         status,result=send(first);assert status==200 and result.get('duplicate') and result['sender']['balance']==95
+        assert result['sentTx']['transferIntent']==locked and result['recvTx']['transferIntent']==locked
+        status,recipient_notifs=request('/api/notifications/2',token=recipient_token);assert status==200
+        recipient_notif=next(n for n in recipient_notifs if n.get('referenceId')==result['recvTx']['id'])
+        assert recipient_notif['metadata']['transferIntent']==locked and '120.00 BDT' in recipient_notif['message']
+        changed_rate_intent={**first,'amount':140,'expectedRate':140,'idempotencyKey':'test-new-fx-rate-1'}
+        status,result=send(changed_rate_intent);assert status==200 and result['sentTx']['amount']==1 and result['sender']['balance']==94
+        locked_at_140={'entryAmount':140,'currency':'BDT','rate':140,'usdAmount':1}
+        assert result['sentTx']['transferIntent']==locked_at_140 and result['recvTx']['transferIntent']==locked_at_140
+        status,recipient_notifs=request('/api/notifications/2',token=recipient_token);assert status==200
+        shifted_notif=next(n for n in recipient_notifs if n.get('referenceId')==result['recvTx']['id'])
+        assert shifted_notif['metadata']['transferIntent']==locked_at_140 and '140.00 BDT' in shifted_notif['message']
         legacy={'senderId':'1','recipientId':'2','amount':60,'currency':'BDT'}
         assert send(legacy)[0]==200
         status,result=send(legacy);assert status==409 and result.get('duplicate')
         stop(proc)
         file = root/'data'/'boostpay_db.json'
         doc = json.loads(file.read_text())
+        doc['currencyConfig']['manualRates']['BDT'] = 120
+        doc['fxCache']['rates']['BDT'] = 120
         doc['users'][0]['balance'] = 100
         doc['users'][0]['currency'] = 'BDT'
         doc['users'][0]['sendLock'] = {'mode':'amount','amount':90}

@@ -1289,7 +1289,7 @@ function entryCurrencyOf(owner: any): string {
 }
 
 /** Convert a typed amount into USD using the server's own rate table. */
-function entryAmountToUsd(db: any, owner: any, amount: number, sentCode?: string): { usd: number; code: string; error?: string } {
+function entryAmountToUsd(db: any, owner: any, amount: number, sentCode?: string): { usd: number; code: string; rate?: number; error?: string } {
   const saved = entryCurrencyOf(owner);
   const asked = String(sentCode || saved).toUpperCase();
   if (!CURRENCY_CODES.has(asked)) return { usd: 0, code: asked, error: 'Unknown currency code.' };
@@ -1300,9 +1300,12 @@ function entryAmountToUsd(db: any, owner: any, amount: number, sentCode?: string
   if (asked !== 'USD' && cfg.disabled.includes(asked)) {
     return { usd: 0, code: asked, error: `${asked} is not available right now.` };
   }
-  const usd = toUsd(db, amount, asked);
-  if (usd === null) return { usd: 0, code: asked, error: `No exchange rate for ${asked} yet — please enter the amount in USD.` };
-  return { usd, code: asked };
+  // Resolve the server-side quote once and use that very value for the USD
+  // conversion and the immutable P2P receipt metadata. Never accept a client USD amount.
+  const rate = fxRate(db, asked);
+  if (!(rate > 0)) return { usd: 0, code: asked, error: `No exchange rate for ${asked} yet — please enter the amount in USD.` };
+  const usd = Math.round(((Number(amount) || 0) / rate) * 100) / 100;
+  return { usd, code: asked, rate };
 }
 
 /** Fetch fresh rates from the configured provider (server side, cached in the db). */
@@ -5539,9 +5542,9 @@ async function startServer() {
 
       // Union-merge transactions by id so a stale client push can never wipe
       // server-generated rows (rewards, transfer alerts, admin credits).
-      // SECURITY FIX: REWARD/REFERRAL_COMMISSION are server-authoritative — never accept them from client
-      // (prevents re-introducing deleted duplicate rewards via sync).
-      const SERVER_ONLY_TX_TYPES = new Set(['REWARD','REFERRAL_COMMISSION','YIELD_REWARD','ADMIN_CREDIT','ADMIN_DEBIT']);
+      // Server-authoritative money rows (including both sides of a P2P transfer)
+      // are never created or overwritten by a client sync.
+      const SERVER_ONLY_TX_TYPES = new Set(['REWARD','REFERRAL_COMMISSION','YIELD_REWARD','ADMIN_CREDIT','ADMIN_DEBIT','TRANSFER_SENT','TRANSFER_RECEIVED']);
       const txMap = new Map<string, any>();
       for (const t of (current.transactions || [])) {
         if (t && t.id !== undefined) txMap.set(String(t.id), t);
@@ -5618,9 +5621,9 @@ async function startServer() {
       }
       const messagesToSave = Array.from(msgMap.values()).sort((a: any, b: any) => (a.timestamp || 0) - (b.timestamp || 0));
 
-      // Union-merge notifications by id ("read" state is sticky) — server rows survive
-      // SECURITY FIX: server-generated notifications (YIELD/REFERRAL) cannot be re-added by client
-      const SERVER_ONLY_NOTIF_TYPES = new Set(['YIELD_REWARD','REFERRAL_COMMISSION','REFERRAL_JOINED']);
+      // Union-merge notifications by id. Server-generated transfer receipts are
+      // immutable via client sync; read state changes use the dedicated endpoint.
+      const SERVER_ONLY_NOTIF_TYPES = new Set(['YIELD_REWARD','REFERRAL_COMMISSION','REFERRAL_JOINED','TRANSFER_SENT','TRANSFER_RECEIVED']);
       const notifMap = new Map<string, any>();
       for (const n of (current.notifications || [])) {
         if (n && n.id !== undefined) notifMap.set(String(n.id), n);
@@ -7238,6 +7241,12 @@ async function startServer() {
       const conv = entryAmountToUsd(db, sender, entryInput, entryCode);
       if (conv.error) return res.status(400).json({ error: conv.error, transferNotExecuted: true });
       numAmount = conv.usd;
+      const transferIntent = {
+        entryAmount: entryInput,
+        currency: conv.code,
+        rate: Number(conv.rate),
+        usdAmount: numAmount
+      };
       if (!(numAmount >= 0.1 && numAmount <= 100000)) return res.status(400).json({ error: 'Transfer must be between $0.10 and $100,000 after conversion.', transferNotExecuted: true });
 
       if (sender.isBlocked) return res.status(403).json({ error: 'Your account is suspended.', transferNotExecuted: true });
@@ -7313,9 +7322,12 @@ async function startServer() {
         notes: `P2P transfer received from #${sender.id}`
       };
 
+      // Persist the same send-time face amount and server-locked quote on both
+      // ledger rows. `amount` remains the equal USD debit/credit used by the wallet.
+      (sentTx as any).transferIntent = { ...transferIntent };
+      (recvTx as any).transferIntent = { ...transferIntent };
       // Store the intent and receipt reference in the same state write as the
       // ledger, so retries can be reconciled after a normal server restart.
-      (sentTx as any).transferIntent = { entryAmount: entryInput, currency: entryCode, rate: fxRate(db, entryCode) };
       if (!db.p2pReceipts || typeof db.p2pReceipts !== 'object' || Array.isArray(db.p2pReceipts)) db.p2pReceipts = {};
       db.p2pReceipts[idemKey] = { fingerprint: intentFingerprint, recipientId: String(recipient.id), sentTx, recvTx };
       db.transactions.unshift(recvTx);
@@ -7330,14 +7342,15 @@ async function startServer() {
         userId: recipient.id,
         type: 'TRANSFER_RECEIVED',
         title: 'BOOSTPAY-ALERTS',
-        message: `CREDIT ALERT: $${numAmount.toFixed(2)} has been credited to your wallet from Peer #${sender.id}. Available Balance: $${recipient.balance.toFixed(2)}. Ref: ${recvTx.id}`,
+        message: `CREDIT ALERT: ${entryInput.toFixed(2)} ${conv.code} has been credited to your wallet from Peer #${sender.id}. Available Balance: $${recipient.balance.toFixed(2)}. Ref: ${recvTx.id}`,
         amount: numAmount,
         referenceId: recvTx.id,
         timestamp: Date.now(),
         isRead: false,
         metadata: {
           senderId: sender.id,
-          balanceAfter: recipient.balance
+          balanceAfter: recipient.balance,
+          transferIntent: { ...transferIntent }
         }
       };
 
@@ -7346,14 +7359,15 @@ async function startServer() {
         userId: sender.id,
         type: 'TRANSFER_SENT',
         title: 'BOOSTPAY-ALERTS',
-        message: `DEBIT ALERT: $${numAmount.toFixed(2)} was transferred to Peer #${recipient.id}. Remaining Balance: $${sender.balance.toFixed(2)}. Ref: ${sentTx.id}`,
+        message: `DEBIT ALERT: ${entryInput.toFixed(2)} ${conv.code} was transferred to Peer #${recipient.id}. Remaining Balance: $${sender.balance.toFixed(2)}. Ref: ${sentTx.id}`,
         amount: numAmount,
         referenceId: sentTx.id,
         timestamp: Date.now(),
         isRead: false,
         metadata: {
           recipientId: recipient.id,
-          balanceAfter: sender.balance
+          balanceAfter: sender.balance,
+          transferIntent: { ...transferIntent }
         }
       };
 

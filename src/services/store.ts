@@ -1,6 +1,7 @@
-import { User, Transaction, Conversation, Message, SystemConfig, InboxNotification, AuditLog, SessionDevice } from '../types';
+import { User, Transaction, Conversation, Message, SystemConfig, InboxNotification, AuditLog, SessionDevice, TransferIntent } from '../types';
 import { copyToClipboard as clipboardHelper } from '../utils/clipboard';
 import { formatGlobalMoney } from '../lib/currency';
+import { formatTransferAmount, getTransferIntent } from '../utils/transferIntent';
 
 const STORAGE_USERS = 'boostpay_users_v4';
 const STORAGE_CURRENT_USER = 'boostpay_current_user_v4';
@@ -18,6 +19,7 @@ export interface ToastData {
   type: 'TRANSFER_RECEIVED' | 'TRANSFER_SENT' | 'YIELD_REWARD' | 'SYSTEM_ALERT' | 'CHAT_MESSAGE';
   title: string;
   amount?: number;
+  transferIntent?: TransferIntent;
   senderId?: string;
   referenceId?: string;
   conversationId?: string;
@@ -112,6 +114,7 @@ const txChanged = (a: any, b: any): boolean =>
   String(a?.notes || '') !== String(b?.notes || '')
   || String(a?.status || '') !== String(b?.status || '')
   || Number(a?.amount || 0) !== Number(b?.amount || 0)
+  || JSON.stringify(a?.transferIntent || {}) !== JSON.stringify(b?.transferIntent || {})
   || JSON.stringify(a?.metadata || {}) !== JSON.stringify(b?.metadata || {});
 
 export class BoostPayStore {
@@ -852,20 +855,34 @@ export class BoostPayStore {
               // (with the event's server timestamp, so a buffered/stale event cannot stop the card)
               this.mergeRealtimeUser(data.user, Number(data.timestamp) || 0);
             } else if (data.type === 'notification' && data.notification) {
+              const notif = data.notification;
               const notifs = this.getNotifications();
-              if (!notifs.some(n => n.id === data.notification.id)) {
-                notifs.unshift(data.notification);
+              const existingIndex = notifs.findIndex(n => n.id === notif.id);
+              if (existingIndex < 0) {
+                notifs.unshift(notif);
+                localStorage.setItem(STORAGE_NOTIFICATIONS, JSON.stringify(notifs));
+              } else if (!notifs[existingIndex].metadata?.transferIntent && notif.metadata?.transferIntent) {
+                const existing = notifs[existingIndex];
+                notifs[existingIndex] = { ...existing, ...notif, isRead: existing.isRead || notif.isRead };
                 localStorage.setItem(STORAGE_NOTIFICATIONS, JSON.stringify(notifs));
               }
               // Toast exactly once per notification id (SSE + poll both deliver)
-              if (!this.seenNotificationIds.has(data.notification.id)) {
-                this.seenNotificationIds.add(data.notification.id);
+              if (!this.seenNotificationIds.has(notif.id)) {
+                this.seenNotificationIds.add(notif.id);
+                const toastType = notif.type === 'TRANSFER_RECEIVED' || notif.type === 'TRANSFER_SENT'
+                  ? notif.type
+                  : 'SYSTEM_ALERT';
                 this.triggerToast({
-                  id: data.notification.id,
-                  type: data.notification.type === 'TRANSFER_RECEIVED' ? 'TRANSFER_IN' : 'INFO',
-                  title: data.notification.title || 'BoostPay Alert',
-                  message: data.notification.message || ''
-                } as any);
+                  id: notif.id,
+                  type: toastType,
+                  title: notif.title || 'BoostPay Alert',
+                  amount: Number.isFinite(Number(notif.amount)) ? Number(notif.amount) : undefined,
+                  transferIntent: getTransferIntent(notif) || undefined,
+                  senderId: notif.metadata?.senderId,
+                  referenceId: notif.referenceId,
+                  timestamp: Number(notif.timestamp) || Date.now(),
+                  message: notif.message || ''
+                });
               }
             } else if (data.type === 'banner') {
               this.triggerBanner(data.banner || null);
@@ -1455,20 +1472,29 @@ export class BoostPayStore {
             let hasNewNotifs = false;
 
             for (const n of data.notifications) {
-              if (!allNotifs.some(existing => existing.id === n.id)) {
+              const existingIndex = allNotifs.findIndex(existing => existing.id === n.id);
+              if (existingIndex < 0) {
                 allNotifs.unshift(n);
                 hasNewNotifs = true;
+              } else {
+                const existing = allNotifs[existingIndex];
+                // Upgrade a locally cached receipt with the server-locked P2P face amount/quote.
+                if (!existing.metadata?.transferIntent && n.metadata?.transferIntent) {
+                  allNotifs[existingIndex] = { ...existing, ...n, isRead: existing.isRead || n.isRead };
+                  hasNewNotifs = true;
+                }
               }
 
               // Real-time transfer toast alert check!
               if (this.hasSeededInitialHistory && !this.seenNotificationIds.has(n.id)) {
                 this.seenNotificationIds.add(n.id);
-                if (n.type === 'TRANSFER_RECEIVED') {
+                if (n.type === 'TRANSFER_RECEIVED' || n.type === 'TRANSFER_SENT') {
                   this.triggerToast({
                     id: n.id,
-                    type: 'TRANSFER_RECEIVED',
-                    title: 'Funds Received',
+                    type: n.type,
+                    title: n.type === 'TRANSFER_RECEIVED' ? 'Funds Received' : 'Transfer Sent',
                     amount: n.amount,
+                    transferIntent: getTransferIntent(n) || undefined,
                     senderId: n.metadata?.senderId,
                     referenceId: n.referenceId,
                     timestamp: n.timestamp,
@@ -1504,15 +1530,17 @@ export class BoostPayStore {
                 // If this is an incoming transfer and we already seeded history, trigger toast!
                 if (this.hasSeededInitialHistory && t.type === 'TRANSFER_RECEIVED' && !this.seenNotificationIds.has(t.id)) {
                   this.seenNotificationIds.add(t.id);
+                  const transferIntent = getTransferIntent(t);
                   this.triggerToast({
                     id: t.id,
                     type: 'TRANSFER_RECEIVED',
                     title: 'Funds Received',
                     amount: t.amount,
+                    transferIntent: transferIntent || undefined,
                     senderId: t.senderId,
                     referenceId: t.id,
                     timestamp: t.timestamp,
-                    message: `Received ${formatGlobalMoney(Number(t.amount))} from #${t.senderId || 'Peer'}`
+                    message: `Received ${transferIntent ? formatTransferAmount(transferIntent) : formatGlobalMoney(Number(t.amount))} from #${t.senderId || 'Peer'}`
                   });
                 }
               } else {
