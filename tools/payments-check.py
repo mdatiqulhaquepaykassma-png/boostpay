@@ -470,6 +470,29 @@ data.setdefault('paymentMeta', {}).setdefault('withdrawalPolicy', {}).update({
 })
 db_write(data)
 
+# Create a local-only agent account so the claim endpoint can be checked too.
+claim_agent_email = f'claim{TAG}@gmail.com'
+s, claim_agent_signup = req('/api/agent/register', {
+    'email': claim_agent_email, 'password': 'Staging123!', 'name': 'Policy Claim Agent',
+})
+claim_agent_token = claim_agent_signup.get('token') or ''
+claim_agent_id = str((claim_agent_signup.get('agent') or {}).get('id') or '')
+ck('the isolated test can create an authenticated claim-agent account',
+   s == 200 and bool(claim_agent_token and claim_agent_id.startswith('AGT-')),
+   f'{s} {claim_agent_id}', 'HIGH', 'Could not create the local Cash Agent used to exercise payout claim enforcement.')
+if not claim_agent_token or not claim_agent_id.startswith('AGT-'):
+    sys.exit(1)
+s, claim_agent_me = req('/api/agent/me', token=claim_agent_token)
+ck('the isolated agent account is persisted and authenticated',
+   s == 200 and (claim_agent_me.get('agent') or {}).get('id') == claim_agent_id,
+   f'{s} {claim_agent_me.get("error", "")}', 'HIGH', 'The isolated test agent could not authenticate after registration.')
+data = db_read()
+data.setdefault('transactions', []).append({
+    'id': 'TX-POLICY-CLAIM-' + TAG, 'userId': UID, 'type': 'AGENT_TRANSFER_RECEIVED',
+    'amount': 5, 'agentId': claim_agent_id,
+})
+db_write(data)
+
 s, cash_catalog = req('/api/payment/methods?mode=withdraw', token=UTOK)
 cash_ids = {m.get('id') for m in (cash_catalog.get('methods') or [])}
 ck('a credited cash-agent source unlocks the Cash Agent withdrawal option',
@@ -482,8 +505,100 @@ ck('the agent picker shows only the user’s separate source allowances',
    str(source_amounts), 'HIGH', 'Cash-agent options do not show source-specific limits.')
 
 cash_controls_path = f'/api/admin/users/{UID}/withdrawal-controls'
+base_cash_controls = {
+    'hiddenMethodIds': [], 'methodCapOverridesUsd': {},
+    'preferredCashAgentId': '', 'fixedCashAgentId': '',
+}
+s, raised_cash_cap = req(cash_controls_path, {
+    **base_cash_controls, 'agentCapOverridesUsd': {'AGT-POLICY-A': 25},
+}, token=ADMIN_TOKEN)
+s, cash_control_view = req(cash_controls_path, token=ADMIN_TOKEN)
+agent_control_rows = {a.get('id'): a for a in (cash_control_view.get('cashAgents') or [])}
+agent_a_control = agent_control_rows.get('AGT-POLICY-A') or {}
+ck('Admin can raise one user’s AGT lifetime source allowance above credited deposits',
+   s == 200 and abs(float(agent_a_control.get('sourceDepositedUsd') or 0) - 15) < 1e-6
+   and abs(float(agent_a_control.get('sourceAvailableUsd') or 0) - 25) < 1e-6
+   and abs(float(agent_a_control.get('adminCapUsd') or 0) - 25) < 1e-6
+   and agent_a_control.get('sourceCapEnabled') is True,
+   f'{s} AGT-POLICY-A={agent_a_control}', 'CRITICAL', 'Cash Agent source allowance cannot be adjusted per user in Admin.')
+s, raised_agent_list = req('/api/agents', token=UTOK)
+raised_sources = {a.get('id'): a for a in (raised_agent_list.get('agents') or [])}
+ck('the cash-out picker shows the user-specific raised AGT allowance',
+   s == 200 and raised_sources.get('AGT-POLICY-A', {}).get('sourceCapEnabled') is True
+   and abs(float(raised_sources.get('AGT-POLICY-A', {}).get('sourceAvailableUsd') or 0) - 25) < 1e-6,
+   str(raised_sources.get('AGT-POLICY-A')), 'HIGH', 'The user-side agent picker did not receive the Admin source cap.')
+s, raised_cap_over = req('/api/user/send-to-agent', {
+    'agentId': 'AGT-POLICY-A', 'amount': 26, 'currency': 'USD', 'idempotencyKey': 'cash-raised-over-' + TAG,
+}, token=UTOK)
+ck('the raised AGT allowance is still server-enforced',
+   s == 400 and 'remaining withdrawal of $25.00' in str(raised_cap_over.get('error', '')),
+   f'{s} {raised_cap_over.get("error")}', 'CRITICAL', 'A user bypassed the Admin-adjusted AGT allowance.')
+
+# A reduced cap must also be honored by the agent's claim endpoint, including
+# when the global AGT cap switch is disabled after the user creates a payout.
+s, claim_cap_saved = req(cash_controls_path, {
+    **base_cash_controls, 'agentCapOverridesUsd': {
+        'AGT-POLICY-A': 25, claim_agent_id: 10,
+    },
+}, token=ADMIN_TOKEN)
+s, claim_cap_view = req(cash_controls_path, token=ADMIN_TOKEN)
+claim_agent_row = next((a for a in (claim_cap_view.get('cashAgents') or []) if a.get('id') == claim_agent_id), {})
+ck('Admin can configure a source allowance for an authenticated AGT account',
+   s == 200 and abs(float(claim_agent_row.get('sourceDepositedUsd') or 0) - 5) < 1e-6
+   and abs(float(claim_agent_row.get('adminCapUsd') or 0) - 10) < 1e-6
+   and abs(float(claim_agent_row.get('sourceAvailableUsd') or 0) - 10) < 1e-6,
+   f'{s} {claim_agent_row}', 'HIGH', 'The per-user AGT lifetime source cap did not apply to the selected cash agent.')
+s, claim_payout = req('/api/user/send-to-agent', {
+    'agentId': claim_agent_id, 'amount': 5, 'currency': 'USD', 'idempotencyKey': 'claim-cap-' + TAG,
+}, token=UTOK)
+ck('a payout can be reserved under the per-user AGT allowance before its cap changes',
+   s == 200 and claim_payout.get('status') == 'PENDING' and claim_payout.get('agentId') == claim_agent_id,
+   f'{s} payout={claim_payout.get("payoutId")}', 'HIGH', 'Could not create the isolated pending payout for claim enforcement.')
+s, lowered_claim_cap = req(cash_controls_path, {
+    **base_cash_controls, 'agentCapOverridesUsd': {
+        'AGT-POLICY-A': 25, claim_agent_id: 4,
+    },
+}, token=ADMIN_TOKEN)
+s, _ = req('/api/admin/withdrawal-policy', {'agentCapsEnabled': False}, token=ADMIN_TOKEN)
+s, claim_blocked = req('/api/agent/redeem', {'code': claim_payout.get('claimCode')}, token=claim_agent_token)
+ck('an agent cannot claim a pending payout above the reduced per-user cap when global caps are off',
+   s == 409 and 'source allowance of $4.00' in str(claim_blocked.get('error', '')),
+   f'{s} {claim_blocked.get("error")}', 'CRITICAL', 'A pending payout bypassed the reduced AGT source allowance at claim time.')
+s, claim_cancelled = req(f'/api/user/agent-payouts/{claim_payout.get("payoutId")}/cancel', {}, token=UTOK)
+ck('the rejected local claim test payout can be cancelled and refunded',
+   s == 200, f'{s} {claim_cancelled.get("error", "")}', 'HIGH', 'Could not clean up the isolated pending claim test payout.')
+s, _ = req('/api/admin/withdrawal-policy', {'agentCapsEnabled': True}, token=ADMIN_TOKEN)
+
+s, lowered_cash_cap = req(cash_controls_path, {
+    **base_cash_controls, 'agentCapOverridesUsd': {'AGT-POLICY-A': 8},
+}, token=ADMIN_TOKEN)
+s, lowered_cash_view = req(cash_controls_path, token=ADMIN_TOKEN)
+lowered_agent_a = next((a for a in (lowered_cash_view.get('cashAgents') or []) if a.get('id') == 'AGT-POLICY-A'), {})
+ck('Admin can lower the user’s AGT remaining source allowance',
+   s == 200 and abs(float(lowered_agent_a.get('sourceAvailableUsd') or 0) - 8) < 1e-6,
+   f'{s} remaining={lowered_agent_a.get("sourceAvailableUsd")}', 'CRITICAL', 'A per-user AGT source allowance could not be reduced.')
+
+# Per-user AGT overrides remain enforceable even when the global agent-source switch is off.
+s, _ = req('/api/admin/withdrawal-policy', {'agentCapsEnabled': False}, token=ADMIN_TOKEN)
+s, override_with_global_off = req('/api/agents', token=UTOK)
+off_agent_a = next((a for a in (override_with_global_off.get('agents') or []) if a.get('id') == 'AGT-POLICY-A'), {})
+ck('a per-user AGT override remains visible/enforced with global agent caps disabled',
+   s == 200 and override_with_global_off.get('agentCapsEnabled') is False
+   and off_agent_a.get('sourceCapEnabled') is True and abs(float(off_agent_a.get('sourceAvailableUsd') or 0) - 8) < 1e-6,
+   f'{s} {off_agent_a}', 'CRITICAL', 'A per-user AGT cap was lost when global source caps were switched off.')
+s, off_cap_over = req('/api/user/send-to-agent', {
+    'agentId': 'AGT-POLICY-A', 'amount': 9, 'currency': 'USD', 'idempotencyKey': 'cash-off-over-' + TAG,
+}, token=UTOK)
+ck('global-off does not bypass a user-specific AGT source cap',
+   s == 400 and 'remaining withdrawal of $8.00' in str(off_cap_over.get('error', '')),
+   f'{s} {off_cap_over.get("error")}', 'CRITICAL', 'A user-specific cap was ignored by the payout endpoint.')
+s, _ = req('/api/admin/withdrawal-policy', {'agentCapsEnabled': True}, token=ADMIN_TOKEN)
+s, cleared_cash_cap = req(cash_controls_path, {
+    **base_cash_controls, 'agentCapOverridesUsd': {},
+}, token=ADMIN_TOKEN)
+
 s, hidden_cash = req(cash_controls_path, {
-    'hiddenMethodIds': ['PM-TG-AGENT'], 'methodCapOverridesUsd': {}, 'preferredCashAgentId': '', 'fixedCashAgentId': '',
+    'hiddenMethodIds': ['PM-TG-AGENT'], 'methodCapOverridesUsd': {}, 'agentCapOverridesUsd': {}, 'preferredCashAgentId': '', 'fixedCashAgentId': '',
 }, token=ADMIN_TOKEN)
 s, hidden_agent_data = req('/api/agents', token=UTOK)
 ck('per-user hidden Cash Agent setting is reflected in the cash-out API',
@@ -520,6 +635,25 @@ s, cash_over_reserved = req('/api/user/send-to-agent', {
 ck('a pending cash payout reserves its source allowance',
    s == 400 and 'remaining withdrawal of $5.00' in str(cash_over_reserved.get('error', '')),
    f'{s} {cash_over_reserved.get("error")}', 'CRITICAL', 'Pending cash payouts do not reserve source capacity.')
+
+s, lowered_while_pending = req(cash_controls_path, {
+    **base_cash_controls, 'agentCapOverridesUsd': {'AGT-POLICY-A': 12},
+}, token=ADMIN_TOKEN)
+s, pending_cap_view = req(cash_controls_path, token=ADMIN_TOKEN)
+pending_cap_a = next((a for a in (pending_cap_view.get('cashAgents') or []) if a.get('id') == 'AGT-POLICY-A'), {})
+ck('Admin remaining AGT allowance subtracts an existing pending payout after lowering the cap',
+   s == 200 and abs(float(pending_cap_a.get('sourceDepositedUsd') or 0) - 15) < 1e-6
+   and abs(float(pending_cap_a.get('sourceReservedUsd') or 0) - 10) < 1e-6
+   and abs(float(pending_cap_a.get('sourceAvailableUsd') or 0) - 2) < 1e-6,
+   f'{s} credited={pending_cap_a.get("sourceDepositedUsd")} reserved={pending_cap_a.get("sourceReservedUsd")} remaining={pending_cap_a.get("sourceAvailableUsd")}',
+   'CRITICAL', 'The per-user AGT allowance does not include an existing pending source reservation.')
+s, pending_cap_over = req('/api/user/send-to-agent', {
+    'agentId': 'AGT-POLICY-A', 'amount': 3, 'currency': 'USD', 'idempotencyKey': 'cash-pending-cap-over-' + TAG,
+}, token=UTOK)
+ck('the lowered per-user cap is enforced after pending payout reservations',
+   s == 400 and 'remaining withdrawal of $2.00' in str(pending_cap_over.get('error', '')),
+   f'{s} {pending_cap_over.get("error")}', 'CRITICAL', 'Pending reservations were not subtracted from an Admin-adjusted AGT cap.')
+req(cash_controls_path, {**base_cash_controls, 'agentCapOverridesUsd': {}}, token=ADMIN_TOKEN)
 
 cash_before_edit = balance(UID, ADMIN_TOKEN)
 s, cash_edited = req('/api/admin/payment-requests/withdraw', {

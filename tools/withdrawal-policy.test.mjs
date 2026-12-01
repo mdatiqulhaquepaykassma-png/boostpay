@@ -219,6 +219,57 @@ test('per-user method caps reduce lifetime allowance, count existing reservation
   assert.equal(isWithdrawalMethodAvailable(db, 'u1', { id: 'PM-A', category: 'EWALLET' }), false);
 });
 
+test('per-user AGT lifetime source caps can raise or lower remaining allowance and still count reservations', () => {
+  const db = fixture({
+    paymentMeta: { withdrawalPolicy: { ...DEFAULT_WITHDRAWAL_POLICY, agentCapsEnabled: true, singleAgentUnlimited: true } },
+    agents: [{ id: 'AGT-1001', name: 'Cash A', isActive: true }],
+    users: [{ id: 'u1', withdrawalControls: { agentCapOverridesUsd: { 'AGT-1001': 100 } } }],
+    transactions: [{ id: 'TX-A', userId: 'u1', type: 'AGENT_TRANSFER_RECEIVED', amount: 30, agentId: 'AGT-1001' }],
+    agentPayouts: [
+      { id: 'P1', userId: 'u1', agentId: 'AGT-1001', amount: 20, status: 'PENDING' },
+      { id: 'P2', userId: 'u1', agentId: 'AGT-1001', amount: 10, status: 'CLAIMED' },
+      { id: 'P3', userId: 'u1', agentId: 'AGT-1001', amount: 50, status: 'CANCELLED' },
+    ],
+  });
+  const raised = agentSourceLimit(db, 'u1', 'AGT-1001');
+  assert.deepEqual(raised, { enabled: true, unlimited: false, depositedUsd: 30, reservedUsd: 30, availableUsd: 70 });
+  db.paymentMeta.withdrawalPolicy.agentCapsEnabled = false;
+  assert.deepEqual(agentSourceLimit(db, 'u1', 'AGT-1001'), raised, 'the per-user override remains enforced when global AGT caps are off');
+
+  db.users[0].withdrawalControls.agentCapOverridesUsd['AGT-1001'] = 25;
+  const loweredBelowReserved = agentSourceLimit(db, 'u1', 'AGT-1001');
+  assert.equal(loweredBelowReserved.enabled, true);
+  assert.equal(loweredBelowReserved.availableUsd, 0, 'a reduced lifetime cap cannot erase an already reserved/paid amount');
+
+  db.users[0].withdrawalControls.agentCapOverridesUsd['AGT-1001'] = 40;
+  const lowered = agentSourceLimit(db, 'u1', 'AGT-1001');
+  assert.equal(lowered.availableUsd, 10, 'pending and claimed payouts reduce the Admin lifetime cap');
+
+  delete db.users[0].withdrawalControls.agentCapOverridesUsd;
+  const restoredDefault = agentSourceLimit(db, 'u1', 'AGT-1001');
+  assert.equal(restoredDefault.enabled, false, 'global source caps stay off once the per-user override is removed');
+  assert.equal(restoredDefault.availableUsd, 0, 'blank Admin override restores credited-source default less used/reserved payouts');
+
+  db.paymentMeta.withdrawalPolicy.agentCapsEnabled = true;
+  const globalDefault = agentSourceLimit(db, 'u1', 'AGT-1001');
+  assert.equal(globalDefault.enabled, true);
+  assert.equal(globalDefault.unlimited, true, 'without a per-user override, the configured single-agent unlimited exception remains intact');
+});
+
+test('a per-user AGT override can make Cash Agent available without recorded source credits', () => {
+  const db = fixture({
+    paymentMeta: { withdrawalPolicy: { ...DEFAULT_WITHDRAWAL_POLICY, agentCapsEnabled: true, singleAgentUnlimited: false } },
+    paymentMethods: [{ id: 'PM-TG-AGENT', category: 'AGENT' }],
+    agents: [{ id: 'AGT-1001', name: 'Cash A', isActive: true }],
+    users: [{ id: 'u1', withdrawalControls: { agentCapOverridesUsd: { 'AGT-1001': 25 } } }],
+  });
+  assert.equal(agentSourceLimit(db, 'u1', 'AGT-1001').availableUsd, 25);
+  assert.equal(isWithdrawalMethodAvailable(db, 'u1', { id: 'PM-TG-AGENT', category: 'AGENT' }), true);
+
+  db.users[0].withdrawalControls.agentCapOverridesUsd['AGT-1001'] = 0;
+  assert.equal(isWithdrawalMethodAvailable(db, 'u1', { id: 'PM-TG-AGENT', category: 'AGENT' }), false);
+});
+
 test('per-user caps remain enforced when global method caps are off; AGT selection is distinct from WAG source attribution', () => {
   const user = { id: 'u1', withdrawalControls: { methodCapOverridesUsd: { 'PM-A': 40 }, fixedCashAgentId: 'AGT-1001' } };
   const db = fixture({

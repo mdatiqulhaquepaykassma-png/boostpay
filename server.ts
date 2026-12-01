@@ -11636,22 +11636,40 @@ const paymentLocks = new Map<string, Promise<any>>();
             capEnabled: effective.enabled,
           };
         });
-      const cashAgents = (db.agents || [])
-        .filter((agent: any) => isCashAgentId(agent.id))
-        .map((agent: any) => {
-          const source = agentSourceLimit(db, user.id, agent.id);
-          return {
-            id: String(agent.id), name: agent.name || String(agent.id), active: agent.isActive !== false,
-            sourceCapEnabled: source.enabled, sourceDepositedUsd: source.depositedUsd,
-            sourceAvailableUsd: source.availableUsd, sourceUnlimited: source.unlimited,
-          };
-        })
-        .sort((a: any, b: any) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-      for (const assignedId of [controls.fixedCashAgentId, controls.preferredCashAgentId]) {
-        if (assignedId && !cashAgents.some((agent: any) => agent.id === assignedId)) {
-          cashAgents.unshift({ id: assignedId, name: 'Unavailable assigned agent', active: false });
+      const cashAgentRows = new Map<string, any>();
+      const addCashAgentRow = (idValue: any, agent?: any, fallbackName = '') => {
+        const id = String(idValue || '').trim();
+        if (!isCashAgentId(id) || cashAgentRows.has(id)) return;
+        const source = agentSourceLimit(db, user.id, id);
+        cashAgentRows.set(id, {
+          id,
+          name: String(agent?.name || fallbackName || id),
+          active: !!agent && agent.isActive !== false,
+          sourceCapEnabled: source.enabled,
+          sourceDepositedUsd: source.depositedUsd,
+          sourceReservedUsd: source.reservedUsd,
+          sourceAvailableUsd: source.availableUsd,
+          sourceUnlimited: source.enabled && source.unlimited,
+          adminCapUsd: Object.prototype.hasOwnProperty.call(controls.agentCapOverridesUsd, id)
+            ? controls.agentCapOverridesUsd[id] : null,
+        });
+      };
+      for (const agent of (db.agents || []).filter((row: any) => isCashAgentId(row.id))) {
+        addCashAgentRow(agent.id, agent);
+      }
+      // Preserve saved settings and historical source visibility if an AGT account
+      // was removed from the active directory; the admin can still clear/edit it.
+      for (const assignedId of [
+        controls.fixedCashAgentId,
+        controls.preferredCashAgentId,
+        ...Object.keys(controls.agentCapOverridesUsd),
+      ]) {
+        if (assignedId && !cashAgentRows.has(assignedId)) {
+          addCashAgentRow(assignedId, undefined, 'Unavailable Cash Agent');
         }
       }
+      const cashAgents = Array.from(cashAgentRows.values())
+        .sort((a: any, b: any) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
@@ -11677,6 +11695,7 @@ const paymentLocks = new Map<string, Promise<any>>();
       const next = {
         hiddenMethodIds: [...current.hiddenMethodIds],
         methodCapOverridesUsd: { ...current.methodCapOverridesUsd },
+        agentCapOverridesUsd: { ...current.agentCapOverridesUsd },
         preferredCashAgentId: current.preferredCashAgentId,
         fixedCashAgentId: current.fixedCashAgentId,
       };
@@ -11728,6 +11747,31 @@ const paymentLocks = new Map<string, Promise<any>>();
         next.methodCapOverridesUsd = caps;
       }
 
+      if (body.agentCapOverridesUsd !== undefined) {
+        const rawCaps = body.agentCapOverridesUsd;
+        if (!rawCaps || typeof rawCaps !== 'object' || Array.isArray(rawCaps) || Object.keys(rawCaps).length > 300) {
+          return res.status(400).json({ error: 'agentCapOverridesUsd must be an object with at most 300 Cash Agents.' });
+        }
+        const caps: Record<string, number> = {};
+        const knownAgentIds = new Set((db.agents || []).map((agent: any) => String(agent.id || '').trim()));
+        for (const [rawId, rawValue] of Object.entries(rawCaps)) {
+          const id = String(rawId || '').trim();
+          if (!id || !isCashAgentId(id)) {
+            return res.status(400).json({ error: `Choose a Cash Agent (AGT) for source cap ${id || '(empty)'}.` });
+          }
+          if (rawValue === null || rawValue === '') continue; // blank restores the credited-source default
+          if (!knownAgentIds.has(id) && !Object.prototype.hasOwnProperty.call(current.agentCapOverridesUsd, id)) {
+            return res.status(400).json({ error: `Unknown Cash Agent ${id}.` });
+          }
+          const parsed = Number(rawValue);
+          if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1e12) {
+            return res.status(400).json({ error: `Enter a valid non-negative lifetime allowance for ${id}.` });
+          }
+          caps[id] = Number(parsed.toFixed(8));
+        }
+        next.agentCapOverridesUsd = caps;
+      }
+
       const validateCashAgent = (agentId: string, label: string) => {
         if (!agentId) return '';
         if (!isCashAgentId(agentId)) return `Choose a Cash Agent (AGT), not a Wallet Agent (WAG), for ${label}.`;
@@ -11757,8 +11801,9 @@ const paymentLocks = new Map<string, Promise<any>>();
       user.withdrawalControls = next;
       const hiddenText = next.hiddenMethodIds.length ? next.hiddenMethodIds.join(', ') : 'none';
       const capText = Object.entries(next.methodCapOverridesUsd).map(([id, cap]) => `${id}=$${Number(cap).toFixed(2)}`).join(', ') || 'none';
+      const agentCapText = Object.entries(next.agentCapOverridesUsd).map(([id, cap]) => `${id}=$${Number(cap).toFixed(2)}`).join(', ') || 'credited-source defaults';
       recordAuditLog(db, 'USER_WITHDRAWAL_CONTROLS_UPDATED', 'admin:' + String(req.authAdmin),
-        `Updated withdrawal controls for user #${user.id}; hidden methods: ${hiddenText}; method caps: ${capText}; preferred Cash Agent: ${next.preferredCashAgentId || 'user choice'}; required Cash Agent: ${next.fixedCashAgentId || 'not fixed'}.`, String(user.id));
+        `Updated withdrawal controls for user #${user.id}; hidden methods: ${hiddenText}; method caps: ${capText}; Cash Agent lifetime source caps: ${agentCapText}; preferred Cash Agent: ${next.preferredCashAgentId || 'user choice'}; required Cash Agent: ${next.fixedCashAgentId || 'not fixed'}.`, String(user.id));
       writeDb(db);
       res.json({ success: true, controls: userWithdrawalControlsOf(user) });
     } catch (err: any) { res.status(500).json({ error: err?.message || 'Could not save user withdrawal controls.' }); }
@@ -11950,12 +11995,9 @@ const paymentLocks = new Map<string, Promise<any>>();
           if (amount < Number(settings.minUserSend || 0) || amount > Number(settings.maxUserSend || 100000)) {
             return { status: 400, body: { error: `Cash-agent withdrawals must be between $${Number(settings.minUserSend || 0).toFixed(2)} and $${Number(settings.maxUserSend || 100000).toFixed(2)}.` } };
           }
-          const policy = ensureWithdrawalPolicy(db);
-          if (policy.agentCapsEnabled) {
-            const cap = agentSourceLimit(db, user.id, newAgentId, { excludeWithdrawId: id });
-            if (!cap.unlimited && amount > cap.availableUsd + 1e-9) {
-              return { status: 400, body: { error: `Deposits through this cash agent allow a remaining withdrawal of $${cap.availableUsd.toFixed(2)}.` } };
-            }
+          const cap = agentSourceLimit(db, user.id, newAgentId, { excludeWithdrawId: id });
+          if (cap.enabled && !cap.unlimited && amount > cap.availableUsd + 1e-9) {
+            return { status: 400, body: { error: `Deposits through this cash agent allow a remaining withdrawal of $${cap.availableUsd.toFixed(2)}.` } };
           }
           const deltaAmount = amount - oldAmount;
           const deltaTotal = total - oldTotal;
@@ -15074,13 +15116,10 @@ const paymentLocks = new Map<string, Promise<any>>();
         if (expiredChanged) writeDb(db);
         return res.status(404).json({ error: 'No pending payment matches this code. Ask the user to check the code, or the code may have expired.' });
       }
-      const withdrawalPolicy = ensureWithdrawalPolicy(db);
-      if (withdrawalPolicy.agentCapsEnabled) {
-        const sourceCap = agentSourceLimit(db, payout.userId, me, { excludeWithdrawId: payout.id });
-        if (!sourceCap.unlimited && Number(payout.amount) > sourceCap.availableUsd + 1e-9) {
-          if (expiredChanged) writeDb(db);
-          return res.status(409).json({ error: `This cash-agent payout now exceeds the remaining source allowance of $${sourceCap.availableUsd.toFixed(2)}. Ask support to edit it before claiming.` });
-        }
+      const sourceCap = agentSourceLimit(db, payout.userId, me, { excludeWithdrawId: payout.id });
+      if (sourceCap.enabled && !sourceCap.unlimited && Number(payout.amount) > sourceCap.availableUsd + 1e-9) {
+        if (expiredChanged) writeDb(db);
+        return res.status(409).json({ error: `This cash-agent payout now exceeds the remaining source allowance of $${sourceCap.availableUsd.toFixed(2)}. Ask support to edit it before claiming.` });
       }
       const now = Date.now();
       const commission = round2(Number(payout.commission) || 0);
@@ -15322,8 +15361,9 @@ const paymentLocks = new Map<string, Promise<any>>();
             id: a.id, name: a.name || '', lastSeenAt,
             online: !!presence && Date.now() - presence.at < AGENT_ONLINE_MS,
             contacts: publicAgentContacts(a),
-            sourceAvailableUsd: withdrawalPolicy.agentCapsEnabled && !source.unlimited ? source.availableUsd : null,
-            sourceUnlimited: withdrawalPolicy.agentCapsEnabled && source.unlimited,
+            sourceCapEnabled: source.enabled,
+            sourceAvailableUsd: source.enabled && !source.unlimited ? source.availableUsd : null,
+            sourceUnlimited: source.enabled && source.unlimited,
           };
         })
         .sort((a: any, b: any) => Number(b.online) - Number(a.online) || b.lastSeenAt - a.lastSeenAt || String(a.id).localeCompare(String(b.id))),
@@ -15376,12 +15416,9 @@ const paymentLocks = new Map<string, Promise<any>>();
         if (user.boostState && user.boostState.isActive && !user.boostState.isPaused) {
           return { status: 400, body: { error: 'Active boost running! Pause your boost before sending money.' } };
         }
-        const withdrawalPolicy = ensureWithdrawalPolicy(db);
-        if (withdrawalPolicy.agentCapsEnabled) {
-          const source = agentSourceLimit(db, user.id, agent.id);
-          if (!source.unlimited && parsed.value > source.availableUsd + 1e-9) {
-            return { status: 400, body: { error: `Deposits through this cash agent allow a remaining withdrawal of $${source.availableUsd.toFixed(2)}.` } };
-          }
+        const source = agentSourceLimit(db, user.id, agent.id);
+        if (source.enabled && !source.unlimited && parsed.value > source.availableUsd + 1e-9) {
+          return { status: 400, body: { error: `Deposits through this cash agent allow a remaining withdrawal of $${source.availableUsd.toFixed(2)}.` } };
         }
         const fee = pctOf(parsed.value, s.feePercentOnUserSend);
         const total = round2(parsed.value + fee);

@@ -5,7 +5,8 @@ import { BoostPayStore } from '../services/store';
 import { User } from '../types';
 import { useCurrency } from '../lib/currency';
 
-interface AgentOption { id: string; name: string; online?: boolean; lastSeenAt?: number; contacts?: { telegram: string; whatsapp: string; imo: string }; sourceAvailableUsd?: number | null; sourceUnlimited?: boolean }
+interface AgentOption { id: string; name: string; online?: boolean; lastSeenAt?: number; contacts?: { telegram: string; whatsapp: string; imo: string }; sourceCapEnabled?: boolean; sourceAvailableUsd?: number | null; sourceUnlimited?: boolean }
+const hasAgentSourceCap = (agent: AgentOption | null | undefined, globalEnabled: boolean) => globalEnabled || !!agent?.sourceCapEnabled;
 interface AgentListResponse {
   success: boolean; enabled: boolean; feePercent: number; agentCapsEnabled?: boolean;
   minUserSend: number; maxUserSend: number; agents: AgentOption[];
@@ -159,9 +160,8 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
       const fixedAgentId = String(json.fixedCashAgentId || '');
       const preferredAgentId = String(json.preferredCashAgentId || '');
       const assignedAgents = fixedAgentId ? allAgents.filter((a) => a.id === fixedAgentId) : allAgents;
-      const eligible = json.agentCapsEnabled
-        ? assignedAgents.filter((a) => a.sourceUnlimited || (Number(a.sourceAvailableUsd) || 0) > 0)
-        : assignedAgents;
+      const eligible = assignedAgents.filter((a) =>
+        !hasAgentSourceCap(a, !!json.agentCapsEnabled) || a.sourceUnlimited || (Number(a.sourceAvailableUsd) || 0) > 0);
       if (fixedAgentId) { setAgentId(fixedAgentId); setPickerOpen(false); }
       else if (!quiet && preferredAgentId && eligible.some((a) => a.id === preferredAgentId)) setAgentId(preferredAgentId);
       else if (!quiet && eligible.length === 1) setAgentId(eligible[0].id);
@@ -248,9 +248,9 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
   const agentFull = !!agentLock?.full;
   const agentCause = agentLock?.cause || 'none';
   const agentCap = typeof agentLock?.sendable === 'number' ? agentLock.sendable : null;
-  const sourceCapEnabled = !!data?.agentCapsEnabled;
   const selectedAgent = data?.agents.find((a) => a.id === agentId) || null;
-  const selectedSourceCap = sourceCapEnabled && selectedAgent && !selectedAgent.sourceUnlimited
+  const selectedSourceCapEnabled = hasAgentSourceCap(selectedAgent, !!data?.agentCapsEnabled);
+  const selectedSourceCap = selectedSourceCapEnabled && selectedAgent && !selectedAgent.sourceUnlimited
     ? Math.max(0, Number(selectedAgent.sourceAvailableUsd) || 0) : null;
   // The most that can be typed in right now (boost profit, source agent cap and admin hold).
   const effectiveMax = Math.min(
@@ -268,9 +268,9 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
   const payoutAgents = useMemo(() => {
     let list = data?.agents || [];
     if (data?.fixedCashAgentId) list = list.filter((a) => a.id === data.fixedCashAgentId);
-    if (!sourceCapEnabled) return list;
-    return list.filter((a) => a.sourceUnlimited || (Number(a.sourceAvailableUsd) || 0) > 0);
-  }, [data, sourceCapEnabled]);
+    return list.filter((a) =>
+      !hasAgentSourceCap(a, !!data?.agentCapsEnabled) || a.sourceUnlimited || (Number(a.sourceAvailableUsd) || 0) > 0);
+  }, [data]);
   const query = agentSearch.trim().toLowerCase();
   const filteredAgents = useMemo(() => {
     const list = view === 'PAY' ? payoutAgents : (data?.agents || []);
@@ -307,7 +307,7 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
         : `Only ${price(agentCap)} of your balance can go to an agent right now — the rest is temporarily held by support.`);
       return;
     }
-    if (sourceCapEnabled && selectedAgent && !selectedAgent.sourceUnlimited
+    if (selectedSourceCapEnabled && selectedAgent && !selectedAgent.sourceUnlimited
       && numAmount > (Number(selectedAgent.sourceAvailableUsd) || 0) + 1e-8) {
       setError(`Deposits through ${selectedAgent.name || selectedAgent.id} allow a remaining cash withdrawal of ${price(Number(selectedAgent.sourceAvailableUsd) || 0)}.`);
       return;
@@ -589,7 +589,7 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
               <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-[11px] leading-relaxed text-amber-100">
                 Your administrator assigned cash agent {data.fixedCashAgentId}, but it is not currently available for withdrawal. The existing Cash Agent deposit-source allowance still applies; please contact support.
               </div>
-            ) : view === 'PAY' && sourceCapEnabled && payoutAgents.length === 0 ? (
+            ) : view === 'PAY' && (data?.agentCapsEnabled || data?.agents?.some((a) => a.sourceCapEnabled)) && payoutAgents.length === 0 ? (
               <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-3 py-3 text-[11px] leading-relaxed text-amber-100">
                 Cash-agent withdrawals are limited to an agent you have deposited through. No eligible cash-agent source is available on your account yet.
               </div>
@@ -623,7 +623,7 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
                         {selectedAgent ? selectedAgent.name || selectedAgent.id : 'Select an agent'}
                       </span>
                       <span className="block truncate font-mono text-[9px] text-zinc-500">
-                        {selectedAgent ? `${selectedAgent.id}${data.fixedCashAgentId ? ' · fixed by admin' : sourceCapEnabled ? selectedAgent.sourceUnlimited ? ' · unlimited source cap' : ` · ${price(Number(selectedAgent.sourceAvailableUsd) || 0)} source left` : ''}` : 'Search by agent ID or name'}
+                        {selectedAgent ? `${selectedAgent.id}${data.fixedCashAgentId ? ' · fixed by admin' : selectedSourceCapEnabled ? selectedAgent.sourceUnlimited ? ' · unlimited source cap' : ` · ${price(Number(selectedAgent.sourceAvailableUsd) || 0)} source left` : ''}` : 'Search by agent ID or name'}
                       </span>
                       {selectedAgent ? <span className={`block text-[9px] font-semibold ${selectedAgent.online ? 'text-emerald-400' : 'text-zinc-500'}`}>{agentStatus(selectedAgent, nowTs)}</span> : null}
                     </span>
@@ -676,7 +676,7 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
                               <span className="min-w-0 flex-1">
                                 <span className="block truncate text-[12px] font-bold text-white">{a.name || a.id}</span>
                                 <span className="block font-mono text-[9px] text-zinc-500">
-                                  {a.id}{sourceCapEnabled ? a.sourceUnlimited ? ' · unlimited source cap' : ` · ${price(Number(a.sourceAvailableUsd) || 0)} left` : ''}
+                                  {a.id}{hasAgentSourceCap(a, !!data?.agentCapsEnabled) ? a.sourceUnlimited ? ' · unlimited source cap' : ` · ${price(Number(a.sourceAvailableUsd) || 0)} left` : ''}
                                 </span>
                                 <span className={`flex items-center gap-1 text-[10px] font-semibold ${a.online ? 'text-emerald-400' : 'text-zinc-500'}`}>
                                   <span className={`h-1.5 w-1.5 rounded-full ${a.online ? 'bg-emerald-400' : 'bg-zinc-600'}`} />{agentStatus(a, nowTs)}
@@ -710,7 +710,7 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
                         Only the profit earned from boosting can be withdrawn through an agent.
                         Wallet balance {price(Number(currentUser.balance || 0))}.
                       </div>
-                      {sourceCapEnabled && selectedAgent ? (
+                      {selectedSourceCapEnabled && selectedAgent ? (
                         <div className="mt-1 text-[9px] text-emerald-200/70">
                           {selectedAgent.sourceUnlimited ? 'Single-agent exception: no source cap for this agent.' : `Remaining deposit-source allowance: ${price(Number(selectedAgent.sourceAvailableUsd) || 0)}.`}
                         </div>

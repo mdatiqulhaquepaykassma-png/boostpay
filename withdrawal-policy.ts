@@ -36,6 +36,8 @@ export type UserWithdrawalControls = {
   hiddenMethodIds: string[];
   /** Total lifetime cap per method. Each value may only be below that method's credited deposits. */
   methodCapOverridesUsd: Record<string, number>;
+  /** Per-user lifetime AGT cash-source allowance; intentionally may raise or lower the credited-source default. */
+  agentCapOverridesUsd: Record<string, number>;
   /** Suggested AGT payout handler for future withdrawals; it does not change source attribution. */
   preferredCashAgentId: string;
   /** Require this AGT handler for future Cash Agent withdrawals; empty leaves the choice open. */
@@ -72,10 +74,20 @@ export function userWithdrawalControlsOf(user: any): UserWithdrawalControls {
     if (!/^PM-[A-Z0-9_-]{1,64}$/.test(id) || !Number.isFinite(cap) || cap < 0) continue;
     methodCapOverridesUsd[id] = round8(cap);
   }
+  const agentCapOverridesUsd: Record<string, number> = {};
+  const rawAgentCaps = raw.agentCapOverridesUsd && typeof raw.agentCapOverridesUsd === 'object' && !Array.isArray(raw.agentCapOverridesUsd)
+    ? raw.agentCapOverridesUsd : {};
+  for (const [agentId, rawCap] of Object.entries(rawAgentCaps).slice(0, 300)) {
+    const id = keyOf(agentId);
+    const cap = Number(rawCap);
+    if (!isCashAgentId(id) || !Number.isFinite(cap) || cap < 0 || cap > 1e12) continue;
+    agentCapOverridesUsd[id] = round8(cap);
+  }
   const fixedCashAgentId = keyOf(raw.fixedCashAgentId);
   return {
     hiddenMethodIds,
     methodCapOverridesUsd,
+    agentCapOverridesUsd,
     preferredCashAgentId: keyOf(raw.preferredCashAgentId || fixedCashAgentId),
     fixedCashAgentId,
   };
@@ -284,8 +296,13 @@ function agentSourceLimitFromSources(
 ): SourceLimit {
   const id = keyOf(agentId);
   const depositedUsd = sources.agents.get(id) || 0;
+  const user = (Array.isArray(db?.users) ? db.users : []).find((u: any) => keyOf(u.id) === keyOf(userId));
+  const controls = userWithdrawalControlsOf(user);
+  const hasAdminCap = Object.prototype.hasOwnProperty.call(controls.agentCapOverridesUsd, id);
+  const adminCapUsd = hasAdminCap ? controls.agentCapOverridesUsd[id] : depositedUsd;
   const soleAgent = sources.agents.size === 1 && sources.agents.has(id);
-  const unlimited = policy.singleAgentUnlimited && soleAgent;
+  const unlimited = !hasAdminCap && policy.singleAgentUnlimited && soleAgent;
+  const allowedLifetimeUsd = hasAdminCap ? adminCapUsd : depositedUsd;
   const excluded = keyOf(opts.excludeWithdrawId);
   const paymentWithdrawals = Array.isArray(db?.withdrawRequests) ? db.withdrawRequests : [];
   const cashPayouts = Array.isArray(db?.agentPayouts) ? db.agentPayouts : [];
@@ -301,12 +318,13 @@ function agentSourceLimitFromSources(
       ? sum + amountOf(row.amount)
       : sum;
   }, 0);
+  const reservedUsd = round8(paymentReserved + cashReserved);
   return {
-    enabled: policy.agentCapsEnabled,
+    enabled: policy.agentCapsEnabled || hasAdminCap,
     unlimited,
     depositedUsd,
-    reservedUsd: round8(paymentReserved + cashReserved),
-    availableUsd: round8(Math.max(0, depositedUsd - paymentReserved - cashReserved)),
+    reservedUsd,
+    availableUsd: round8(Math.max(0, allowedLifetimeUsd - reservedUsd)),
   };
 }
 
@@ -399,14 +417,17 @@ export function withdrawalMethodAvailability(
   if (!isUserWithdrawalMethodVisible(user, method?.id)) return { available: false };
   if (String(method?.category || '').toUpperCase() === 'AGENT') {
     if (!isCashAgentWithdrawalVisible(db, user)) return { available: false };
-    if (!policy.agentCapsEnabled) return { available: true };
+    const controls = userWithdrawalControlsOf(user);
+    if (!policy.agentCapsEnabled && Object.keys(controls.agentCapOverridesUsd).length === 0) return { available: true };
     const sources = collectDepositSources(db, userId);
     const cashAgents = Array.isArray(db?.agents) ? db.agents : [];
     const available = cashAgents.some((agent: any) => {
       const id = keyOf(agent.id);
       if (!isCashAgentId(id) || agent.isActive === false) return false;
       const limit = agentSourceLimitFromSources(db, userId, id, {}, sources, policy);
-      return limit.depositedUsd > 0 && (limit.unlimited || limit.availableUsd > 0);
+      // If global caps are off, agents without a per-user cap remain eligible.
+      // A manual per-user cap also makes an otherwise uncredited AGT eligible.
+      return !limit.enabled || limit.unlimited || limit.availableUsd > 0;
     });
     return { available };
   }

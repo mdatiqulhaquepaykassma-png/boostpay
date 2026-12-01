@@ -21,9 +21,16 @@ type MethodControl = {
 
 type CashAgent = {
   id: string; name: string; active: boolean; sourceCapEnabled?: boolean;
-  sourceDepositedUsd?: number; sourceAvailableUsd?: number; sourceUnlimited?: boolean;
+  sourceDepositedUsd?: number; sourceReservedUsd?: number; sourceAvailableUsd?: number;
+  sourceUnlimited?: boolean; adminCapUsd?: number | null;
 };
-type Controls = { hiddenMethodIds: string[]; methodCapOverridesUsd: Record<string, number>; preferredCashAgentId: string; fixedCashAgentId: string };
+type Controls = {
+  hiddenMethodIds: string[];
+  methodCapOverridesUsd: Record<string, number>;
+  agentCapOverridesUsd: Record<string, number>;
+  preferredCashAgentId: string;
+  fixedCashAgentId: string;
+};
 
 const money = (value: number) => `$${(Number.isFinite(Number(value)) ? Number(value) : 0).toFixed(2)}`;
 
@@ -34,6 +41,7 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
   const [cashAgents, setCashAgents] = useState<CashAgent[]>([]);
   const [hiddenMethodIds, setHiddenMethodIds] = useState<string[]>([]);
   const [capDraft, setCapDraft] = useState<Record<string, string>>({});
+  const [agentCapDraft, setAgentCapDraft] = useState<Record<string, string>>({});
   const [preferredCashAgentId, setPreferredCashAgentId] = useState('');
   const [forceCashAgent, setForceCashAgent] = useState(false);
   const [globalMethodCapsEnabled, setGlobalMethodCapsEnabled] = useState(true);
@@ -49,15 +57,21 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
       const json = await res.json().catch(() => null);
       if (!res.ok) throw new Error(json?.error || `Could not load withdrawal controls (HTTP ${res.status}).`);
       const rows: MethodControl[] = Array.isArray(json?.methods) ? json.methods : [];
-      const controls: Controls = json?.controls || { hiddenMethodIds: [], methodCapOverridesUsd: {}, preferredCashAgentId: '', fixedCashAgentId: '' };
+      const controls: Controls = json?.controls || { hiddenMethodIds: [], methodCapOverridesUsd: {}, agentCapOverridesUsd: {}, preferredCashAgentId: '', fixedCashAgentId: '' };
+      const agents: CashAgent[] = Array.isArray(json?.cashAgents) ? json.cashAgents : [];
       setMethods(rows);
-      setCashAgents(Array.isArray(json?.cashAgents) ? json.cashAgents : []);
+      setCashAgents(agents);
       setHiddenMethodIds(Array.isArray(controls.hiddenMethodIds) ? controls.hiddenMethodIds : []);
       const caps: Record<string, string> = {};
       for (const row of rows) {
         if (row.canSetCap && row.adminCapUsd !== null && row.adminCapUsd !== undefined) caps[row.id] = String(row.adminCapUsd);
       }
+      const agentCaps: Record<string, string> = {};
+      for (const agent of agents) {
+        if (agent.adminCapUsd !== null && agent.adminCapUsd !== undefined) agentCaps[agent.id] = String(agent.adminCapUsd);
+      }
       setCapDraft(caps);
+      setAgentCapDraft(agentCaps);
       setPreferredCashAgentId(String(controls.preferredCashAgentId || controls.fixedCashAgentId || ''));
       setForceCashAgent(!!controls.fixedCashAgentId);
       setGlobalMethodCapsEnabled(json?.globalMethodCapsEnabled !== false);
@@ -98,6 +112,18 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
       methodCapOverridesUsd[method.id] = Number(value.toFixed(8));
     }
 
+    const agentCapOverridesUsd: Record<string, number> = {};
+    for (const agent of cashAgents) {
+      const raw = String(agentCapDraft[agent.id] ?? '').trim();
+      if (!raw) continue; // blank removes the override and restores credited-source default
+      const value = Number(raw);
+      if (!Number.isFinite(value) || value < 0 || value > 1e12) {
+        setError(`Enter a valid non-negative Cash Agent allowance for ${agent.id}.`);
+        return;
+      }
+      agentCapOverridesUsd[agent.id] = Number(value.toFixed(8));
+    }
+
     if (forceCashAgent && !preferredCashAgentId) {
       setError('Choose a Cash Agent before requiring it for future withdrawals.');
       return;
@@ -111,13 +137,14 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
         body: JSON.stringify({
           hiddenMethodIds,
           methodCapOverridesUsd,
+          agentCapOverridesUsd,
           preferredCashAgentId,
           fixedCashAgentId: forceCashAgent ? preferredCashAgentId : '',
         }),
       });
       const json = await res.json().catch(() => null);
       if (!res.ok) throw new Error(json?.error || `Could not save withdrawal controls (HTTP ${res.status}).`);
-      setNotice('Saved. These controls apply only to this user; existing pending Cash Agent requests are unchanged.');
+      setNotice('Saved for this user. Existing pending Cash Agent payouts stay reserved; a reduced cap can block a payout at claim until the allowance is raised or the payout is cancelled.');
       await load(true);
       window.dispatchEvent(new CustomEvent('boostpay:user-withdrawal-controls-updated', { detail: { userId: String(userId) } }));
     } catch (err: any) {
@@ -141,7 +168,7 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
             <ShieldCheck className="h-4 w-4 text-violet-300" /> Per-user withdrawal controls
           </h4>
           <p className="mt-1 text-[10px] leading-relaxed text-zinc-400">
-            Visibility and source caps here affect User #{userId} only. Caps are lifetime totals and can never exceed credited deposits for that method.
+            These controls affect User #{userId} only. Payment-method caps stay within credited deposits; Cash Agent (AGT) lifetime source caps can be raised or lowered by Admin. Wallet balance and boosted-withdrawal limits still apply.
           </p>
         </div>
         <button type="button" onClick={() => void load()} disabled={loading || saving}
@@ -191,6 +218,7 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
         <div className="max-h-[360px] space-y-2 overflow-y-auto pr-1">
           {methods.map((method) => {
             const isHidden = hiddenMethodIds.includes(method.id);
+            const isAgentMethod = method.category === 'AGENT';
             const source = Number(method.creditedUsd) || 0;
             const capValue = String(capDraft[method.id] ?? '');
             const overSource = capValue.trim() !== '' && Number.isFinite(Number(capValue))
@@ -211,31 +239,82 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
                       {isHidden && <span className="rounded-full bg-rose-500/10 px-1.5 py-0.5 text-[8px] text-rose-300">hidden</span>}
                       {(!method.enabled || !method.withdrawEnabled || !method.userWithdraw) && <span className="rounded-full bg-zinc-800 px-1.5 py-0.5 text-[8px] text-zinc-500">globally unavailable</span>}
                     </div>
-                    <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[9px]">
-                      <span className="text-zinc-500">Credited source <b className="font-mono text-zinc-300">{money(source)}</b></span>
-                      <span className="text-zinc-500">Already reserved <b className="font-mono text-zinc-300">{money(method.reservedUsd)}</b></span>
-                      <span className="text-zinc-500">Remaining now <b className="font-mono text-emerald-300">{method.effectiveUnlimited ? 'single-source exception' : money(method.effectiveAvailableUsd)}</b></span>
-                      <span className="text-zinc-500">Source match <b className="text-zinc-300">{method.category}</b></span>
-                    </div>
+                    {isAgentMethod ? (
+                      <p className="mt-1 text-[9px] text-zinc-500">Cash Agent source is tracked separately for each AGT account below.</p>
+                    ) : (
+                      <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[9px]">
+                        <span className="text-zinc-500">Credited source <b className="font-mono text-zinc-300">{money(source)}</b></span>
+                        <span className="text-zinc-500">Already reserved <b className="font-mono text-zinc-300">{money(method.reservedUsd)}</b></span>
+                        <span className="text-zinc-500">Remaining now <b className="font-mono text-emerald-300">{method.effectiveUnlimited ? 'single-source exception' : money(method.effectiveAvailableUsd)}</b></span>
+                        <span className="text-zinc-500">Source match <b className="text-zinc-300">{method.category}</b></span>
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                <div className="mt-2 flex items-center gap-2 border-t border-zinc-800/80 pt-2">
-                  <span className="min-w-[96px] text-[9px] font-semibold text-zinc-400">Admin lifetime cap</span>
-                  {method.canSetCap ? (
-                    <input type="number" min="0" max={source} step="0.00000001" value={capValue}
-                      onChange={(e) => setCapDraft((prev) => ({ ...prev, [method.id]: e.target.value }))}
-                      disabled={saving}
-                      placeholder="No extra cap"
-                      className={`min-w-0 flex-1 rounded-lg border bg-zinc-950 px-2.5 py-1.5 font-mono text-[10px] text-white outline-none ${overSource ? 'border-rose-500/60' : 'border-zinc-700 focus:border-violet-400/60'}`} />
-                  ) : (
-                    <span className="flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[9px] text-zinc-600">Cash Agent limits use AGT source controls</span>
-                  )}
-                  {method.canSetCap && capValue.trim() && <span className="font-mono text-[8px] text-zinc-500">max {money(source)}</span>}
-                </div>
-                {method.canSetCap && capValue.trim() && !overSource && (
-                  <p className="mt-1 pl-[104px] text-[8px] text-violet-200/70">This sets the maximum cumulative withdrawal through this payment method; current pending/completed requests count toward it.</p>
-                )}
+                {isAgentMethod ? (
+                  <div className="mt-2 border-t border-zinc-800/80 pt-2">
+                    <div className="text-[9px] font-bold text-zinc-200">Cash Agent source controls (AGT)</div>
+                    <p className="mt-1 text-[8px] leading-relaxed text-zinc-500">
+                      Set this user’s lifetime withdrawal allowance for each cash agent. The cap may be higher or lower than credited source; it does not add wallet balance. Blank restores the credited-source limit.
+                    </p>
+                    {cashAgents.length ? (
+                      <div className="mt-2 space-y-2">
+                        {cashAgents.map((agent) => {
+                          const credited = Number(agent.sourceDepositedUsd) || 0;
+                          const reserved = Number(agent.sourceReservedUsd) || 0;
+                          const remaining = Number(agent.sourceAvailableUsd) || 0;
+                          const value = String(agentCapDraft[agent.id] ?? '');
+                          const invalid = value.trim() !== '' && (!Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > 1e12);
+                          return (
+                            <div key={agent.id} className="rounded-lg border border-zinc-800 bg-zinc-950/80 p-2">
+                              <div className="flex flex-wrap items-center justify-between gap-1">
+                                <span className="text-[9px] font-bold text-zinc-100">{agent.name} <span className="font-mono text-zinc-500">· {agent.id}</span>{agent.active ? '' : ' · inactive'}</span>
+                                <span className={`rounded-full px-1.5 py-0.5 text-[7px] ${agent.sourceCapEnabled ? 'bg-emerald-500/10 text-emerald-300' : 'bg-amber-500/10 text-amber-200'}`}>
+                                  {agent.sourceCapEnabled ? 'AGT source cap enforced' : 'Global AGT cap off'}
+                                </span>
+                              </div>
+                              <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[8px]">
+                                <span className="text-zinc-500">Credited source <b className="font-mono text-zinc-300">{money(credited)}</b></span>
+                                <span className="text-zinc-500">Used / reserved <b className="font-mono text-zinc-300">{money(reserved)}</b></span>
+                                <span className="text-zinc-500">Remaining now <b className="font-mono text-emerald-300">{agent.sourceUnlimited ? 'single-source exception' : money(remaining)}</b></span>
+                                <span className="text-zinc-500">Source match <b className="text-zinc-300">AGENT</b></span>
+                              </div>
+                              <label className="mt-2 flex items-center gap-2 border-t border-zinc-800/80 pt-2">
+                                <span className="min-w-[112px] text-[8px] font-semibold text-zinc-400">Admin lifetime cap</span>
+                                <input type="number" min="0" max="1000000000000" step="0.00000001" value={value}
+                                  onChange={(e) => setAgentCapDraft((prev) => ({ ...prev, [agent.id]: e.target.value }))}
+                                  disabled={saving}
+                                  placeholder={`Use ${money(credited)} source`}
+                                  className={`min-w-0 flex-1 rounded-lg border bg-zinc-900 px-2.5 py-1.5 font-mono text-[9px] text-white outline-none ${invalid ? 'border-rose-500/60' : 'border-zinc-700 focus:border-violet-400/60'}`} />
+                              </label>
+                              {value.trim() && !invalid && (
+                                <p className="mt-1 pl-[120px] text-[8px] text-violet-200/70">Lifetime allowance {money(Number(value))}; pending and claimed payouts count against it.</p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="mt-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-[8px] text-zinc-500">No Cash Agent (AGT) accounts are configured.</div>
+                    )}
+                  </div>
+                ) : method.canSetCap ? (
+                  <>
+                    <div className="mt-2 flex items-center gap-2 border-t border-zinc-800/80 pt-2">
+                      <span className="min-w-[96px] text-[9px] font-semibold text-zinc-400">Admin lifetime cap</span>
+                      <input type="number" min="0" max={source} step="0.00000001" value={capValue}
+                        onChange={(e) => setCapDraft((prev) => ({ ...prev, [method.id]: e.target.value }))}
+                        disabled={saving}
+                        placeholder="No extra cap"
+                        className={`min-w-0 flex-1 rounded-lg border bg-zinc-950 px-2.5 py-1.5 font-mono text-[10px] text-white outline-none ${overSource ? 'border-rose-500/60' : 'border-zinc-700 focus:border-violet-400/60'}`} />
+                      {capValue.trim() && <span className="font-mono text-[8px] text-zinc-500">max {money(source)}</span>}
+                    </div>
+                    {capValue.trim() && !overSource && (
+                      <p className="mt-1 pl-[104px] text-[8px] text-violet-200/70">This sets the maximum cumulative withdrawal through this payment method; current pending/completed requests count toward it.</p>
+                    )}
+                  </>
+                ) : null}
               </div>
             );
           })}
