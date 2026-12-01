@@ -225,7 +225,11 @@ function allocateProRataUnits(totalUnits: bigint, weights: bigint[]): bigint[] {
  * P2P Send Money reduces only AGT lots, pro-rata across the AGT principal that
  * existed when each send was made; the send can never consume a later deposit.
  */
-export function collectDepositSources(db: any, userId: any): DepositSources {
+export function collectDepositSources(
+  db: any,
+  userId: any,
+  options: { applySendMoneyDeductions?: boolean } = {},
+): DepositSources {
   const uid = keyOf(userId);
   const lots: DepositSourceLot[] = [];
   const seenLotIds = new Set<string>();
@@ -298,27 +302,40 @@ export function collectDepositSources(db: any, userId: any): DepositSources {
     });
   });
 
-  // Transactions are newest-first. Apply each successful user Send Money debit
-  // to the AGT deposits that already existed at that timestamp, pro-rata.
-  const sends: Array<{ amount: number; timestamp: number; index: number }> = [];
-  transactions.forEach((tx: any, index: number) => {
-    if (keyOf(tx.userId) !== uid || String(tx.type || '').toUpperCase() !== 'TRANSFER_SENT') return;
-    const amount = amountOf(tx.amount);
-    const timestamp = timestampOf(tx.timestamp, tx.createdAt);
-    if (amount > 0 && timestamp > 0) sends.push({ amount, timestamp, index });
-  });
-  sends.sort((a, b) => a.timestamp - b.timestamp || b.index - a.index);
-  for (const send of sends) {
-    const eligibleLots = lots.filter((lot) => isCashAgentId(lot.agentId)
-      && lot.timestamp <= send.timestamp && sourceUnits(lot.remainingUsd) > 0n);
-    if (!eligibleLots.length) continue;
-    const weights = eligibleLots.map((lot) => sourceUnits(lot.remainingUsd));
-    const totalPrincipal = weights.reduce((sum, weight) => sum + weight, 0n);
-    const deduction = sourceUnits(send.amount) < totalPrincipal ? sourceUnits(send.amount) : totalPrincipal;
-    const deductions = allocateProRataUnits(deduction, weights);
-    eligibleLots.forEach((lot, index) => {
-      lot.remainingUsd = sourceUsd(weights[index] - deductions[index]);
+  // Referral commissions keep the prior credited-source eligibility rule. Their
+  // allocator asks for an unadjusted view; boost yield and withdrawal limits use
+  // remaining principal after successful P2P Send Money debits.
+  if (options.applySendMoneyDeductions !== false) {
+    // The /api/transfer route creates TRANSFER_SENT only after it debits and
+    // credits both wallets, then commits the receipt and ledger together. Failed
+    // sends have no such row; ignore any explicitly non-settled legacy/imported row.
+    // Cash-agent payouts use AGENT_TRANSFER_SENT plus payoutStatus and are handled
+    // as payout reservations, not as P2P Send Money principal deductions.
+    const nonSettledStatuses = new Set([
+      'PENDING', 'PROCESSING', 'FAILED', 'FAILURE', 'REJECTED', 'CANCELLED', 'CANCELED',
+      'EXPIRED', 'REFUNDED', 'REVERSED', 'VOID', 'VOIDED', 'ABORTED', 'ERROR',
+    ]);
+    const sends: Array<{ amount: number; timestamp: number; index: number }> = [];
+    transactions.forEach((tx: any, index: number) => {
+      if (keyOf(tx.userId) !== uid || String(tx.type || '').toUpperCase() !== 'TRANSFER_SENT') return;
+      if (nonSettledStatuses.has(String(tx.status || '').toUpperCase())) return;
+      const amount = amountOf(tx.amount);
+      const timestamp = timestampOf(tx.timestamp, tx.createdAt);
+      if (amount > 0 && timestamp > 0) sends.push({ amount, timestamp, index });
     });
+    sends.sort((a, b) => a.timestamp - b.timestamp || b.index - a.index);
+    for (const send of sends) {
+      const eligibleLots = lots.filter((lot) => isCashAgentId(lot.agentId)
+        && lot.timestamp <= send.timestamp && sourceUnits(lot.remainingUsd) > 0n);
+      if (!eligibleLots.length) continue;
+      const weights = eligibleLots.map((lot) => sourceUnits(lot.remainingUsd));
+      const totalPrincipal = weights.reduce((sum, weight) => sum + weight, 0n);
+      const deduction = sourceUnits(send.amount) < totalPrincipal ? sourceUnits(send.amount) : totalPrincipal;
+      const deductions = allocateProRataUnits(deduction, weights);
+      eligibleLots.forEach((lot, index) => {
+        lot.remainingUsd = sourceUsd(weights[index] - deductions[index]);
+      });
+    }
   }
 
   const methods = new Map<string, number>();
@@ -391,7 +408,9 @@ export function recordSourceProfitGrowth(db: any, userId: any, rawAmount: any): 
   const user = (Array.isArray(db?.users) ? db.users : []).find((row: any) => keyOf(row.id) === keyOf(userId));
   if (!user) return { methods: [], agents: [] };
 
-  const sources = collectDepositSources(db, userId);
+  // Preserve the original referral rule: eligibility is based on all credited
+  // sources, even if a later P2P send has depleted the source's principal.
+  const sources = collectDepositSources(db, userId, { applySendMoneyDeductions: false });
   const growth = sourceProfitGrowthMapsOf(user);
   const creditedMethods: string[] = [];
   const creditedAgents: string[] = [];

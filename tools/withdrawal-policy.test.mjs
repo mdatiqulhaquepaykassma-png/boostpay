@@ -267,6 +267,28 @@ test('referral commission growth keeps the existing full-growth-per-eligible-sou
   assert.equal(agentSourceLimit(db, 'u1', 'WAG-A').availableUsd, 220, 'method and agent reservations are deducted from their matching source caps');
 });
 
+test('referral growth keeps depleted AGT sources eligible; failed or pending P2P rows and AGT payouts do not reduce principal', () => {
+  const db = fixture({
+    transactions: [
+      { id: 'TX-AGT-A', userId: 'u1', type: 'AGENT_TRANSFER_RECEIVED', amount: 50, agentId: 'AGT-A', timestamp: 100 },
+      { id: 'TX-SEND-SETTLED', userId: 'u1', type: 'TRANSFER_SENT', amount: 50, timestamp: 200 },
+      { id: 'TX-AGT-B', userId: 'u1', type: 'AGENT_TRANSFER_RECEIVED', amount: 80, agentId: 'AGT-B', timestamp: 300 },
+      { id: 'TX-SEND-FAILED', userId: 'u1', type: 'TRANSFER_SENT', amount: 80, timestamp: 400, status: 'FAILED' },
+      { id: 'TX-SEND-PENDING', userId: 'u1', type: 'TRANSFER_SENT', amount: 20, timestamp: 500, status: 'PENDING' },
+      { id: 'TX-AGENT-PAYOUT', userId: 'u1', type: 'AGENT_TRANSFER_SENT', amount: 40, timestamp: 600, payoutStatus: 'PENDING' },
+    ],
+  });
+
+  const remaining = collectDepositSources(db, 'u1');
+  assert.equal(remaining.agents.has('AGT-A'), false, 'a settled send fully depletes the earlier AGT lot');
+  assert.equal(remaining.agents.get('AGT-B'), 80, 'failed and pending rows do not consume principal');
+  assert.deepEqual(recordSourceProfitGrowth(db, 'u1', 10), {
+    methods: [], agents: ['AGT-A', 'AGT-B'],
+  }, 'referral eligibility remains based on the complete credited-source history');
+  assert.equal(agentSourceLimit(db, 'u1', 'AGT-A').lifetimeCapUsd, 10);
+  assert.equal(agentSourceLimit(db, 'u1', 'AGT-B').lifetimeCapUsd, 90);
+});
+
 test('future boost yield is prorated across unique deposit lots and credited only to each lot’s linked sources', () => {
   const db = fixture({
     users: [{ id: 'u1', lifetimeProfit: 500 }],
