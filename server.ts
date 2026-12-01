@@ -21,7 +21,7 @@ import {
   ensureWithdrawalPolicy, normalizeWithdrawalPolicy,
   methodSourceLimit, agentSourceLimit, methodWithdrawalSourceInfo, withdrawalMethodAvailability,
   userWithdrawalControlsOf, isUserWithdrawalMethodVisible, preferredCashAgentIdOf, fixedCashAgentIdOf, isCashAgentWithdrawalVisible,
-  isCashAgentId, isWalletAgentId,
+  isCashAgentId, isWalletAgentId, recordSourceProfitGrowth,
 } from './withdrawal-policy';
 import { parseSms, normalizeTrxId } from './sms-parse';
 import { normalizeAgentContacts, publicAgentContacts } from './agent-contacts';
@@ -2895,7 +2895,7 @@ function requireUserOrAdmin(req: any, res: any, next: any) {
 /** Never leak credentials through the API. All sensitive fields stripped — only public profile visible to frontend. */
 function publicUser(u: any): any {
   if (!u || typeof u !== 'object') return u;
-  const { password, passwordPlain, passwordHash, phrase, resetToken, resetExpires, emailVerificationCode, emailVerificationExpires, adminWithdrawableAdjustment, withdrawalControls: _withdrawalControls, ...rest } = u;
+  const { password, passwordPlain, passwordHash, phrase, resetToken, resetExpires, emailVerificationCode, emailVerificationExpires, adminWithdrawableAdjustment, withdrawalControls: _withdrawalControls, withdrawalSourceProfitGrowthUsd: _withdrawalSourceProfitGrowthUsd, ...rest } = u;
   // serverTime lets the app paint boost progress from elapsedMs + time-since-receipt instead of
   // `Date.now() - startedAt`. A phone whose clock is a few minutes off used to show 0 s / 0.0 %
   // (or jump straight to 100 %) while the server compounded normally.
@@ -3456,8 +3456,9 @@ function adminUserView(u: any, dbArg?: any): any {
   const db = dbArg && typeof dbArg === 'object' && !Array.isArray(dbArg) ? dbArg : null;
   const lock = sendLockOf(u);
   const agent = agentLockOf(u);
+  const { withdrawalSourceProfitGrowthUsd: _sourceProfitGrowthUsd, ...adminVisibleUser } = u;
   return {
-    ...u,
+    ...adminVisibleUser,
     boostState: liveBoostState(u),
     hasPassword: !!u.password,
     sendLock: { mode: lock.full ? 'full' : (lock.amount > 0 ? 'amount' : 'off'), amount: lock.amount, note: lock.note, setAt: lock.setAt },
@@ -3861,6 +3862,9 @@ setInterval(() => {
             const expectedBal = priorBal + finalYield;
             user.balance = expectedBal;
             user.lifetimeProfit = (Number(user.lifetimeProfit) || 0) + finalYield;
+            // Each existing deposit method/agent gets this newly earned profit
+            // added to its source allowance; old lifetimeProfit is not backfilled.
+            recordSourceProfitGrowth(db, user.id, finalYield);
             // verify balanceAfter
             if (Math.abs(Number(user.balance) - expectedBal) > 1e-6) {
               console.error(`[ticker] balanceAfter mismatch user ${user.id} expected ${expectedBal} got ${user.balance} — correcting`);
@@ -3955,6 +3959,7 @@ setInterval(() => {
                       const expectedRefBal = priorRefBal + commission;
                       referrer.balance = expectedRefBal;
                       referrer.lifetimeProfit = (Number(referrer.lifetimeProfit) || 0) + commission;
+                      recordSourceProfitGrowth(db, referrer.id, commission);
                       if (Math.abs(Number(referrer.balance) - expectedRefBal) > 1e-6) referrer.balance = expectedRefBal;
                       if (referrer.boostState) referrer.boostState.targetDurationMs = calculateDynamicDuration(referrer.balance, db.users, db.config);
                       let commTxId = 'TX-' + Math.floor(10000000 + Math.random() * 90000000);
@@ -5464,7 +5469,8 @@ async function startServer() {
     'isTempFreeze',
     'isPermanentFreeze',
     'adminNote',
-    'withdrawalControls' // per-user Admin controls; never accept a client /sync overwrite
+    'withdrawalControls', // per-user Admin controls; never accept a client /sync overwrite
+    'withdrawalSourceProfitGrowthUsd' // server-calculated source growth; never accept a client /sync overwrite
   ];
 
   app.post('/api/sync', rateLimit(30), (req, res) => {
@@ -5513,7 +5519,7 @@ async function startServer() {
                 serverOwned[key] = Number(serverUser[key]) || 0;
                 continue;
               }
-              if (key === 'withdrawalControls') {
+              if (key === 'withdrawalControls' || key === 'withdrawalSourceProfitGrowthUsd') {
                 serverOwned[key] = serverUser[key];
                 continue;
               }
@@ -11631,6 +11637,9 @@ const paymentLocks = new Map<string, Promise<any>>();
             // Clamp stale historical values after any source correction; the server
             // also clamps enforcement, and saving the form persists this safe value.
             adminCapUsd: storedCap === null ? null : Math.min(storedCap, source.methodDepositedUsd),
+            baseCapUsd: effective.baseCapUsd,
+            profitGrowthUsd: effective.profitGrowthUsd,
+            lifetimeCapUsd: effective.lifetimeCapUsd,
             effectiveAvailableUsd: effective.availableUsd,
             effectiveUnlimited: effective.unlimited,
             capEnabled: effective.enabled,
@@ -11647,6 +11656,9 @@ const paymentLocks = new Map<string, Promise<any>>();
           active: !!agent && agent.isActive !== false,
           sourceCapEnabled: source.enabled,
           sourceDepositedUsd: source.depositedUsd,
+          sourceBaseCapUsd: source.baseCapUsd,
+          sourceProfitGrowthUsd: source.profitGrowthUsd,
+          sourceLifetimeCapUsd: source.lifetimeCapUsd,
           sourceReservedUsd: source.reservedUsd,
           sourceAvailableUsd: source.availableUsd,
           sourceUnlimited: source.enabled && source.unlimited,
@@ -15363,6 +15375,8 @@ const paymentLocks = new Map<string, Promise<any>>();
             contacts: publicAgentContacts(a),
             sourceCapEnabled: source.enabled,
             sourceAvailableUsd: source.enabled && !source.unlimited ? source.availableUsd : null,
+            sourceProfitGrowthUsd: source.profitGrowthUsd,
+            sourceLifetimeCapUsd: source.lifetimeCapUsd,
             sourceUnlimited: source.enabled && source.unlimited,
           };
         })

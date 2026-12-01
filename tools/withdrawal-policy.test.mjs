@@ -4,6 +4,7 @@ import {
   DEFAULT_WITHDRAWAL_POLICY,
   agentSourceLimit,
   collectDepositSources,
+  recordSourceProfitGrowth,
   methodSourceLimit,
   methodWithdrawalSourceInfo,
   isWithdrawalMethodAvailable,
@@ -84,7 +85,9 @@ test('method and agent limits are independent and reserve pending/completed payo
   });
 
   assert.deepEqual(methodSourceLimit(db, 'u1', 'PM-A'), {
-    enabled: true, unlimited: false, depositedUsd: 140, reservedUsd: 50, availableUsd: 90,
+    enabled: true, unlimited: false, depositedUsd: 140,
+    baseCapUsd: 140, profitGrowthUsd: 0, lifetimeCapUsd: 140,
+    reservedUsd: 50, availableUsd: 90,
   });
   assert.equal(agentSourceLimit(db, 'u1', 'WAG-A').availableUsd, 80);
   assert.equal(agentSourceLimit(db, 'u1', 'WAG-B').availableUsd, 10);
@@ -206,7 +209,11 @@ test('per-user method caps reduce lifetime allowance, count existing reservation
     withdrawRequests: [withdrawal('W1', 'PM-A', 30, 'PENDING')],
   });
   const capped = methodSourceLimit(db, 'u1', 'PM-A');
-  assert.deepEqual(capped, { enabled: true, unlimited: false, depositedUsd: 100, reservedUsd: 30, availableUsd: 20 });
+  assert.deepEqual(capped, {
+    enabled: true, unlimited: false, depositedUsd: 100,
+    baseCapUsd: 50, profitGrowthUsd: 0, lifetimeCapUsd: 50,
+    reservedUsd: 30, availableUsd: 20,
+  });
   assert.equal(isWithdrawalMethodAvailable(db, 'u1', { id: 'PM-A', category: 'EWALLET' }), true);
 
   db.users[0].withdrawalControls.methodCapOverridesUsd['PM-A'] = 150; // corrupted/stale storage must fail closed
@@ -217,6 +224,46 @@ test('per-user method caps reduce lifetime allowance, count existing reservation
   db.users[0].withdrawalControls.methodCapOverridesUsd['PM-A'] = 0;
   assert.equal(methodSourceLimit(db, 'u1', 'PM-A').availableUsd, 0);
   assert.equal(isWithdrawalMethodAvailable(db, 'u1', { id: 'PM-A', category: 'EWALLET' }), false);
+});
+
+test('each new withdrawable profit increment grows every previously credited method and agent source', () => {
+  const db = fixture({
+    paymentMeta: { withdrawalPolicy: { ...DEFAULT_WITHDRAWAL_POLICY, singleMethodUnlimited: false, singleAgentUnlimited: false } },
+    users: [{ id: 'u1', lifetimeProfit: 500, withdrawalControls: {
+      methodCapOverridesUsd: { 'PM-A': 30 }, agentCapOverridesUsd: { 'AGT-A': 25 },
+    } }],
+    agents: [{ id: 'AGT-A', isActive: true }, { id: 'AGT-B', isActive: true }],
+    depositRequests: [approvedDeposit('D1', 'PM-A', 50, 'WAG-A')],
+    transactions: [
+      { id: 'TX-AGT-A', userId: 'u1', type: 'AGENT_TRANSFER_RECEIVED', amount: 40, agentId: 'AGT-A' },
+    ],
+  });
+
+  assert.equal(methodSourceLimit(db, 'u1', 'PM-A').profitGrowthUsd, 0, 'pre-feature lifetimeProfit is not backfilled');
+  assert.deepEqual(recordSourceProfitGrowth(db, 'u1', 100), {
+    methods: ['PM-A'], agents: ['WAG-A', 'AGT-A'],
+  });
+  db.depositRequests.push(approvedDeposit('D2', 'PM-B', 75, 'WAG-B'));
+  db.transactions.push({ id: 'TX-AGT-B', userId: 'u1', type: 'AGENT_TRANSFER_RECEIVED', amount: 60, agentId: 'AGT-B' });
+  assert.deepEqual(recordSourceProfitGrowth(db, 'u1', 100), {
+    methods: ['PM-A', 'PM-B'], agents: ['WAG-A', 'WAG-B', 'AGT-A', 'AGT-B'],
+  });
+
+  assert.deepEqual(methodSourceLimit(db, 'u1', 'PM-A'), {
+    enabled: true, unlimited: false, depositedUsd: 50,
+    baseCapUsd: 30, profitGrowthUsd: 200, lifetimeCapUsd: 230,
+    reservedUsd: 0, availableUsd: 230,
+  }, 'the Admin method base gets future growth added on top');
+  assert.equal(methodSourceLimit(db, 'u1', 'PM-B').lifetimeCapUsd, 175);
+  assert.equal(agentSourceLimit(db, 'u1', 'WAG-A').lifetimeCapUsd, 250);
+  assert.equal(agentSourceLimit(db, 'u1', 'WAG-B').lifetimeCapUsd, 175);
+  assert.equal(agentSourceLimit(db, 'u1', 'AGT-A').lifetimeCapUsd, 225, 'an Admin AGT base allowance grows by the same profit');
+  assert.equal(agentSourceLimit(db, 'u1', 'AGT-B').lifetimeCapUsd, 160);
+
+  db.withdrawRequests.push(withdrawal('W-PM-A', 'PM-A', 10, 'PENDING', 'WAG-A'));
+  db.agentPayouts.push({ id: 'P-WAG-A', userId: 'u1', agentId: 'WAG-A', amount: 20, status: 'PENDING' });
+  assert.equal(methodSourceLimit(db, 'u1', 'PM-A').availableUsd, 220);
+  assert.equal(agentSourceLimit(db, 'u1', 'WAG-A').availableUsd, 220, 'method and agent reservations are deducted from their matching source caps');
 });
 
 test('per-user AGT lifetime source caps can raise or lower remaining allowance and still count reservations', () => {
@@ -232,7 +279,11 @@ test('per-user AGT lifetime source caps can raise or lower remaining allowance a
     ],
   });
   const raised = agentSourceLimit(db, 'u1', 'AGT-1001');
-  assert.deepEqual(raised, { enabled: true, unlimited: false, depositedUsd: 30, reservedUsd: 30, availableUsd: 70 });
+  assert.deepEqual(raised, {
+    enabled: true, unlimited: false, depositedUsd: 30,
+    baseCapUsd: 100, profitGrowthUsd: 0, lifetimeCapUsd: 100,
+    reservedUsd: 30, availableUsd: 70,
+  });
   db.paymentMeta.withdrawalPolicy.agentCapsEnabled = false;
   assert.deepEqual(agentSourceLimit(db, 'u1', 'AGT-1001'), raised, 'the per-user override remains enforced when global AGT caps are off');
 

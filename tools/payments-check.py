@@ -288,11 +288,16 @@ ck('the user catalogue reports the Admin-reduced source allowance',
    f'{s} available={capped_method.get("sourcePolicy", {}).get("methodAvailableUsd")}', 'HIGH', 'The lower per-user cap is not reflected in the user view.')
 sync_user = next((u for u in db_read().get('users', []) if str(u.get('id')) == UID), {})
 sync_user['withdrawalControls'] = {'hiddenMethodIds': ['PM-TESTWALLET'], 'methodCapOverridesUsd': {'PM-TESTWALLET': 30}, 'preferredCashAgentId': '', 'fixedCashAgentId': ''}
+sync_user['withdrawalSourceProfitGrowthUsd'] = {'methods': {'PM-TESTWALLET': 9999}, 'agents': {'AGT-1': 9999}}
 s, sync_result = req('/api/sync', {'users': [sync_user]}, token=UTOK)
 s, after_sync_controls = req(controls_path, token=ADMIN_TOKEN)
-ck('client /sync cannot replace or remove Admin-owned withdrawal controls',
+saved_user = next((u for u in db_read().get('users', []) if str(u.get('id')) == UID), {})
+saved_growth = saved_user.get('withdrawalSourceProfitGrowthUsd') or {}
+ck('client /sync cannot replace Admin controls or forge source profit growth',
    s == 200 and after_sync_controls.get('controls', {}).get('methodCapOverridesUsd', {}).get('PM-TESTWALLET') == 10
-   and 'PM-TESTWALLET' not in (after_sync_controls.get('controls', {}).get('hiddenMethodIds') or []),
+   and 'PM-TESTWALLET' not in (after_sync_controls.get('controls', {}).get('hiddenMethodIds') or [])
+   and not (saved_growth.get('methods') or {}).get('PM-TESTWALLET')
+   and not (saved_growth.get('agents') or {}).get('AGT-1'),
    f'{s} sync={sync_result.get("success")} controls={after_sync_controls.get("controls")}',
    'CRITICAL', 'A stale client sync overwrote per-user Admin withdrawal rules.')
 s, over_user_cap = req('/api/user/withdraw-request', {
@@ -703,6 +708,58 @@ ck('changing the future fixed AGT does not reassign an existing pending request'
    current_pending.get('status') == 'PENDING' and current_pending.get('agentId') == 'AGT-POLICY-B',
    f'{current_pending.get("status")} {current_pending.get("agentId")}', 'HIGH', 'The new fixed-agent setting changed an existing request.')
 req(fixed_controls_path, {'hiddenMethodIds': [], 'methodCapOverridesUsd': {}, 'preferredCashAgentId': '', 'fixedCashAgentId': ''}, token=ADMIN_TOKEN)
+
+# Seed only the local test user's future-only earned source growth to verify that
+# Admin and user endpoints expose/enforce the increased lifetime caps.
+data = db_read()
+growth_user = next((u for u in data.get('users', []) if str(u.get('id')) == UID), None)
+if growth_user:
+    growth_user['withdrawalSourceProfitGrowthUsd'] = {
+        'methods': {'PM-TESTWALLET': 40},
+        'agents': {'AGT-POLICY-A': 5, 'AGT-POLICY-B': 10},
+    }
+db_write(data)
+s, grown_controls = req(cash_controls_path, token=ADMIN_TOKEN)
+grown_method = next((m for m in (grown_controls.get('methods') or []) if m.get('id') == 'PM-TESTWALLET'), {})
+grown_agents = {a.get('id'): a for a in (grown_controls.get('cashAgents') or [])}
+ck('Admin shows new lifetime-cap growth for a credited payment method and AGT source',
+   s == 200 and abs(float(grown_method.get('creditedUsd') or 0) - 30) < 1e-6
+   and abs(float(grown_method.get('profitGrowthUsd') or 0) - 40) < 1e-6
+   and abs(float(grown_method.get('lifetimeCapUsd') or 0) - 70) < 1e-6
+   and abs(float((grown_agents.get('AGT-POLICY-A') or {}).get('sourceProfitGrowthUsd') or 0) - 5) < 1e-6
+   and abs(float((grown_agents.get('AGT-POLICY-A') or {}).get('sourceLifetimeCapUsd') or 0) - 20) < 1e-6,
+   f'{s} method={grown_method} AGT-A={grown_agents.get("AGT-POLICY-A")}', 'CRITICAL', 'The Admin panel does not reflect earned-profit source-cap growth.')
+s, grown_catalog = req('/api/payment/methods?mode=withdraw', token=UTOK)
+grown_method_user = next((m for m in (grown_catalog.get('methods') or []) if m.get('id') == 'PM-TESTWALLET'), {})
+grown_method_policy = grown_method_user.get('sourcePolicy') or {}
+ck('the user method catalogue receives the expanded profit-grown source cap',
+   s == 200 and abs(float(grown_method_policy.get('methodProfitGrowthUsd') or 0) - 40) < 1e-6
+   and abs(float(grown_method_policy.get('methodLifetimeCapUsd') or 0) - 70) < 1e-6,
+   f'{s} {grown_method_policy}', 'HIGH', 'The user withdrawal view does not receive the expanded method source cap.')
+s, profile = req(f'/api/users/{UID}', token=UTOK)
+ck('server-calculated source-profit growth is not exposed in the public user profile',
+   s == 200 and 'withdrawalSourceProfitGrowthUsd' not in (profile.get('user') or {}),
+   f'{s} keys={sorted((profile.get("user") or {}).keys())}', 'CRITICAL', 'Private source-growth accounting leaked through the profile API.')
+s, grown_agent_list = req('/api/agents', token=UTOK)
+grown_agent_a = next((a for a in (grown_agent_list.get('agents') or []) if a.get('id') == 'AGT-POLICY-A'), {})
+ck('the user cash-out picker receives source-profit growth and the expanded allowance',
+   s == 200 and abs(float(grown_agent_a.get('sourceProfitGrowthUsd') or 0) - 5) < 1e-6
+   and abs(float(grown_agent_a.get('sourceAvailableUsd') or 0) - 20) < 1e-6,
+   f'{s} {grown_agent_a}', 'HIGH', 'The user-side AGT source allowance did not include accrued boost profit.')
+s, grown_cap_over = req('/api/user/send-to-agent', {
+    'agentId': 'AGT-POLICY-A', 'amount': 21, 'currency': 'USD', 'idempotencyKey': 'cash-growth-over-' + TAG,
+}, token=UTOK)
+ck('cash payout enforcement applies the profit-grown lifetime cap',
+   s == 400 and 'remaining withdrawal of $20.00' in str(grown_cap_over.get('error', '')),
+   f'{s} {grown_cap_over.get("error")}', 'CRITICAL', 'A cash payout bypassed the expanded source cap.')
+method_remaining = float(grown_method.get('effectiveAvailableUsd') or 0)
+s, grown_method_over = req('/api/user/withdraw-request', {
+    'methodId': 'PM-TESTWALLET', 'amount': method_remaining + 1,
+    'destination': {'accountName': 'Test Holder', 'accountNumber': '01800000000'},
+}, token=UTOK)
+ck('payment-method withdrawal enforcement applies profit-grown lifetime capacity',
+   s == 400 and f'remaining withdrawal of ${method_remaining:.2f}' in str(grown_method_over.get('error', '')),
+   f'{s} {grown_method_over.get("error")}', 'CRITICAL', 'A method withdrawal bypassed the expanded source cap.')
 
 # ── 5. admin switches ────────────────────────────────────────────────────────
 section('5. admin switches')

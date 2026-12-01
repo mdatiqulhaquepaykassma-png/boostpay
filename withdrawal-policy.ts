@@ -48,6 +48,9 @@ export type SourceLimit = {
   enabled: boolean;
   unlimited: boolean;
   depositedUsd: number;
+  baseCapUsd: number;
+  profitGrowthUsd: number;
+  lifetimeCapUsd: number;
   reservedUsd: number;
   availableUsd: number;
 };
@@ -237,6 +240,65 @@ export function collectDepositSources(db: any, userId: any): DepositSources {
   return { methods, agents, walletAgentsByMethod };
 }
 
+export type SourceProfitGrowthKind = 'method' | 'agent';
+
+/** Read profit earned into the lifetime cap after this source was first credited. */
+export function sourceProfitGrowthUsdOf(user: any, kind: SourceProfitGrowthKind, sourceId: any): number {
+  const map = kind === 'method'
+    ? user?.withdrawalSourceProfitGrowthUsd?.methods
+    : user?.withdrawalSourceProfitGrowthUsd?.agents;
+  const amount = Number(map && map[keyOf(sourceId)]);
+  return Number.isFinite(amount) && amount > 0 ? round8(amount) : 0;
+}
+
+/**
+ * Add a newly withdrawable lifetime-profit increment to every payment method
+ * and source agent this user has already been credited through. The maps start
+ * empty after deployment, so pre-deployment profit is deliberately excluded;
+ * a source first credited later only receives future increments.
+ */
+export function recordSourceProfitGrowth(db: any, userId: any, rawAmount: any): { methods: string[]; agents: string[] } {
+  const amount = round8(amountOf(rawAmount));
+  if (amount <= 0) return { methods: [], agents: [] };
+  const user = (Array.isArray(db?.users) ? db.users : []).find((row: any) => keyOf(row.id) === keyOf(userId));
+  if (!user) return { methods: [], agents: [] };
+
+  const sources = collectDepositSources(db, userId);
+  const rawGrowth = user.withdrawalSourceProfitGrowthUsd && typeof user.withdrawalSourceProfitGrowthUsd === 'object'
+    && !Array.isArray(user.withdrawalSourceProfitGrowthUsd) ? user.withdrawalSourceProfitGrowthUsd : {};
+  const normalizeGrowthMap = (raw: any, validId: (id: string) => boolean) => {
+    const out: Record<string, number> = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [rawId, rawValue] of Object.entries(raw)) {
+      const id = keyOf(rawId);
+      const value = Number(rawValue);
+      if (!validId(id) || !Number.isFinite(value) || value <= 0) continue;
+      out[id] = round8(value);
+    }
+    return out;
+  };
+  const methodGrowth = normalizeGrowthMap(rawGrowth.methods, (id) => /^PM-[A-Z0-9_-]{1,64}$/i.test(id));
+  const agentGrowth = normalizeGrowthMap(rawGrowth.agents, (id) => isCashAgentId(id) || isWalletAgentId(id));
+  const creditedMethods: string[] = [];
+  const creditedAgents: string[] = [];
+
+  for (const id of sources.methods.keys()) {
+    if (!/^PM-[A-Z0-9_-]{1,64}$/i.test(id)) continue;
+    methodGrowth[id] = round8((methodGrowth[id] || 0) + amount);
+    creditedMethods.push(id);
+  }
+  for (const id of sources.agents.keys()) {
+    if (!isCashAgentId(id) && !isWalletAgentId(id)) continue;
+    agentGrowth[id] = round8((agentGrowth[id] || 0) + amount);
+    creditedAgents.push(id);
+  }
+
+  if (creditedMethods.length || creditedAgents.length) {
+    user.withdrawalSourceProfitGrowthUsd = { methods: methodGrowth, agents: agentGrowth };
+  }
+  return { methods: creditedMethods, agents: creditedAgents };
+}
+
 function isCommittedWithdrawal(row: any): boolean {
   return ['PENDING', 'COMPLETED'].includes(String(row?.status || '').toUpperCase());
 }
@@ -255,10 +317,12 @@ function methodSourceLimitFromSources(
   const controls = userWithdrawalControlsOf(user);
   const hasAdminCap = Object.prototype.hasOwnProperty.call(controls.methodCapOverridesUsd, id);
   const adminCapUsd = hasAdminCap ? controls.methodCapOverridesUsd[id] : depositedUsd;
-  const cappedDepositedUsd = Math.min(depositedUsd, adminCapUsd);
+  const baseCapUsd = round8(Math.min(depositedUsd, adminCapUsd));
+  const profitGrowthUsd = sourceProfitGrowthUsdOf(user, 'method', id);
+  const lifetimeCapUsd = round8(baseCapUsd + profitGrowthUsd);
   const soleMethod = sources.methods.size === 1 && sources.methods.has(id);
-  // A per-user Admin cap deliberately disables the single-source unlimited
-  // exception for this method. It is still bounded by credited deposits.
+  // A per-user Admin base cap deliberately disables the single-source unlimited
+  // exception for this method. Its credited-source base is still bounded by deposits.
   const unlimited = !hasAdminCap && policy.singleMethodUnlimited && soleMethod;
   const excluded = keyOf(opts.excludeWithdrawId);
   const withdrawals = Array.isArray(db?.withdrawRequests) ? db.withdrawRequests : [];
@@ -271,8 +335,11 @@ function methodSourceLimitFromSources(
     enabled: policy.methodCapsEnabled || hasAdminCap,
     unlimited,
     depositedUsd,
+    baseCapUsd,
+    profitGrowthUsd,
+    lifetimeCapUsd,
     reservedUsd,
-    availableUsd: round8(Math.max(0, cappedDepositedUsd - reservedUsd)),
+    availableUsd: round8(Math.max(0, lifetimeCapUsd - reservedUsd)),
   };
 }
 
@@ -300,9 +367,11 @@ function agentSourceLimitFromSources(
   const controls = userWithdrawalControlsOf(user);
   const hasAdminCap = Object.prototype.hasOwnProperty.call(controls.agentCapOverridesUsd, id);
   const adminCapUsd = hasAdminCap ? controls.agentCapOverridesUsd[id] : depositedUsd;
+  const baseCapUsd = round8(hasAdminCap ? adminCapUsd : depositedUsd);
+  const profitGrowthUsd = sourceProfitGrowthUsdOf(user, 'agent', id);
+  const lifetimeCapUsd = round8(baseCapUsd + profitGrowthUsd);
   const soleAgent = sources.agents.size === 1 && sources.agents.has(id);
   const unlimited = !hasAdminCap && policy.singleAgentUnlimited && soleAgent;
-  const allowedLifetimeUsd = hasAdminCap ? adminCapUsd : depositedUsd;
   const excluded = keyOf(opts.excludeWithdrawId);
   const paymentWithdrawals = Array.isArray(db?.withdrawRequests) ? db.withdrawRequests : [];
   const cashPayouts = Array.isArray(db?.agentPayouts) ? db.agentPayouts : [];
@@ -323,8 +392,11 @@ function agentSourceLimitFromSources(
     enabled: policy.agentCapsEnabled || hasAdminCap,
     unlimited,
     depositedUsd,
+    baseCapUsd,
+    profitGrowthUsd,
+    lifetimeCapUsd,
     reservedUsd,
-    availableUsd: round8(Math.max(0, allowedLifetimeUsd - reservedUsd)),
+    availableUsd: round8(Math.max(0, lifetimeCapUsd - reservedUsd)),
   };
 }
 
@@ -394,6 +466,9 @@ export function methodWithdrawalSourceInfo(db: any, userId: any, methodId: any, 
     methodUnlimited: method.unlimited,
     methodDepositedUsd: method.depositedUsd,
     methodReservedUsd: method.reservedUsd,
+    methodBaseCapUsd: method.baseCapUsd,
+    methodProfitGrowthUsd: method.profitGrowthUsd,
+    methodLifetimeCapUsd: method.lifetimeCapUsd,
     walletAgents,
     // Keep requiring the original source even if that wallet-agent account has
     // been disabled or removed. Otherwise an empty eligible-agent list used to

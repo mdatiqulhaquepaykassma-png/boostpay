@@ -14,6 +14,9 @@ type MethodControl = {
   creditedUsd: number;
   reservedUsd: number;
   adminCapUsd: number | null;
+  baseCapUsd: number;
+  profitGrowthUsd: number;
+  lifetimeCapUsd: number;
   effectiveAvailableUsd: number;
   effectiveUnlimited: boolean;
   capEnabled: boolean;
@@ -21,7 +24,8 @@ type MethodControl = {
 
 type CashAgent = {
   id: string; name: string; active: boolean; sourceCapEnabled?: boolean;
-  sourceDepositedUsd?: number; sourceReservedUsd?: number; sourceAvailableUsd?: number;
+  sourceDepositedUsd?: number; sourceBaseCapUsd?: number; sourceProfitGrowthUsd?: number;
+  sourceLifetimeCapUsd?: number; sourceReservedUsd?: number; sourceAvailableUsd?: number;
   sourceUnlimited?: boolean; adminCapUsd?: number | null;
 };
 type Controls = {
@@ -168,7 +172,7 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
             <ShieldCheck className="h-4 w-4 text-violet-300" /> Per-user withdrawal controls
           </h4>
           <p className="mt-1 text-[10px] leading-relaxed text-zinc-400">
-            These controls affect User #{userId} only. Payment-method caps stay within credited deposits; Cash Agent (AGT) lifetime source caps can be raised or lowered by Admin. Wallet balance and boosted-withdrawal limits still apply.
+            These controls affect User #{userId} only. Each source’s base (credited principal or Admin base) grows with boost yield and referral commissions earned after this release and after that source is first credited. Payment-method bases stay within credited principal; AGT Admin bases may be higher or lower. Wallet balance and global boosted-withdrawal limits remain separate.
           </p>
         </div>
         <button type="button" onClick={() => void load()} disabled={loading || saving}
@@ -220,7 +224,10 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
             const isHidden = hiddenMethodIds.includes(method.id);
             const isAgentMethod = method.category === 'AGENT';
             const source = Number(method.creditedUsd) || 0;
+            const profitGrowth = Number(method.profitGrowthUsd) || 0;
             const capValue = String(capDraft[method.id] ?? '');
+            const draftBase = capValue.trim() ? Number(capValue) : source;
+            const draftLifetimeCap = draftBase + profitGrowth;
             const overSource = capValue.trim() !== '' && Number.isFinite(Number(capValue))
               && Number(Number(capValue).toFixed(8)) > Number(source.toFixed(8));
             return (
@@ -244,7 +251,9 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
                     ) : (
                       <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[9px]">
                         <span className="text-zinc-500">Credited source <b className="font-mono text-zinc-300">{money(source)}</b></span>
-                        <span className="text-zinc-500">Already reserved <b className="font-mono text-zinc-300">{money(method.reservedUsd)}</b></span>
+                        <span className="text-zinc-500">Boost profit added <b className="font-mono text-zinc-300">{money(method.profitGrowthUsd)}</b></span>
+                        <span className="text-zinc-500">Lifetime cap <b className="font-mono text-zinc-300">{money(method.lifetimeCapUsd)}</b></span>
+                        <span className="text-zinc-500">Used / reserved <b className="font-mono text-zinc-300">{money(method.reservedUsd)}</b></span>
                         <span className="text-zinc-500">Remaining now <b className="font-mono text-emerald-300">{method.effectiveUnlimited ? 'single-source exception' : money(method.effectiveAvailableUsd)}</b></span>
                         <span className="text-zinc-500">Source match <b className="text-zinc-300">{method.category}</b></span>
                       </div>
@@ -256,15 +265,19 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
                   <div className="mt-2 border-t border-zinc-800/80 pt-2">
                     <div className="text-[9px] font-bold text-zinc-200">Cash Agent source controls (AGT)</div>
                     <p className="mt-1 text-[8px] leading-relaxed text-zinc-500">
-                      Set this user’s lifetime withdrawal allowance for each cash agent. The cap may be higher or lower than credited source; it does not add wallet balance. Blank restores the credited-source limit.
+                      Each credited AGT receives future boost yield and referral-profit growth. Set an Admin base allowance above or below credited source; growth is added on top. Blank restores credited principal as the base. This does not add wallet balance.
                     </p>
                     {cashAgents.length ? (
                       <div className="mt-2 space-y-2">
                         {cashAgents.map((agent) => {
                           const credited = Number(agent.sourceDepositedUsd) || 0;
+                          const profitGrowth = Number(agent.sourceProfitGrowthUsd) || 0;
+                          const lifetimeCap = Number(agent.sourceLifetimeCapUsd) || 0;
                           const reserved = Number(agent.sourceReservedUsd) || 0;
                           const remaining = Number(agent.sourceAvailableUsd) || 0;
                           const value = String(agentCapDraft[agent.id] ?? '');
+                          const draftBase = value.trim() ? Number(value) : credited;
+                          const draftLifetimeCap = draftBase + profitGrowth;
                           const invalid = value.trim() !== '' && (!Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > 1e12);
                           return (
                             <div key={agent.id} className="rounded-lg border border-zinc-800 bg-zinc-950/80 p-2">
@@ -276,20 +289,22 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
                               </div>
                               <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[8px]">
                                 <span className="text-zinc-500">Credited source <b className="font-mono text-zinc-300">{money(credited)}</b></span>
+                                <span className="text-zinc-500">Boost profit added <b className="font-mono text-zinc-300">{money(profitGrowth)}</b></span>
+                                <span className="text-zinc-500">Lifetime cap <b className="font-mono text-zinc-300">{money(lifetimeCap)}</b></span>
                                 <span className="text-zinc-500">Used / reserved <b className="font-mono text-zinc-300">{money(reserved)}</b></span>
                                 <span className="text-zinc-500">Remaining now <b className="font-mono text-emerald-300">{agent.sourceUnlimited ? 'single-source exception' : money(remaining)}</b></span>
                                 <span className="text-zinc-500">Source match <b className="text-zinc-300">AGENT</b></span>
                               </div>
                               <label className="mt-2 flex items-center gap-2 border-t border-zinc-800/80 pt-2">
-                                <span className="min-w-[112px] text-[8px] font-semibold text-zinc-400">Admin lifetime cap</span>
+                                <span className="min-w-[112px] text-[8px] font-semibold text-zinc-400">Admin base allowance</span>
                                 <input type="number" min="0" max="1000000000000" step="0.00000001" value={value}
                                   onChange={(e) => setAgentCapDraft((prev) => ({ ...prev, [agent.id]: e.target.value }))}
                                   disabled={saving}
-                                  placeholder={`Use ${money(credited)} source`}
+                                  placeholder={`Use ${money(credited)} base`}
                                   className={`min-w-0 flex-1 rounded-lg border bg-zinc-900 px-2.5 py-1.5 font-mono text-[9px] text-white outline-none ${invalid ? 'border-rose-500/60' : 'border-zinc-700 focus:border-violet-400/60'}`} />
                               </label>
                               {value.trim() && !invalid && (
-                                <p className="mt-1 pl-[120px] text-[8px] text-violet-200/70">Lifetime allowance {money(Number(value))}; pending and claimed payouts count against it.</p>
+                                <p className="mt-1 pl-[120px] text-[8px] text-violet-200/70">Base {money(Number(value))} + earned growth {money(profitGrowth)} = lifetime cap {money(draftLifetimeCap)}; pending and claimed payouts count against it.</p>
                               )}
                             </div>
                           );
@@ -302,16 +317,16 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
                 ) : method.canSetCap ? (
                   <>
                     <div className="mt-2 flex items-center gap-2 border-t border-zinc-800/80 pt-2">
-                      <span className="min-w-[96px] text-[9px] font-semibold text-zinc-400">Admin lifetime cap</span>
+                      <span className="min-w-[96px] text-[9px] font-semibold text-zinc-400">Admin base cap</span>
                       <input type="number" min="0" max={source} step="0.00000001" value={capValue}
                         onChange={(e) => setCapDraft((prev) => ({ ...prev, [method.id]: e.target.value }))}
                         disabled={saving}
-                        placeholder="No extra cap"
+                        placeholder="Use credited base"
                         className={`min-w-0 flex-1 rounded-lg border bg-zinc-950 px-2.5 py-1.5 font-mono text-[10px] text-white outline-none ${overSource ? 'border-rose-500/60' : 'border-zinc-700 focus:border-violet-400/60'}`} />
                       {capValue.trim() && <span className="font-mono text-[8px] text-zinc-500">max {money(source)}</span>}
                     </div>
                     {capValue.trim() && !overSource && (
-                      <p className="mt-1 pl-[104px] text-[8px] text-violet-200/70">This sets the maximum cumulative withdrawal through this payment method; current pending/completed requests count toward it.</p>
+                      <p className="mt-1 pl-[104px] text-[8px] text-violet-200/70">Base {money(Number(capValue))} + earned growth {money(profitGrowth)} = lifetime cap {money(draftLifetimeCap)}; pending/completed requests count against it.</p>
                     )}
                   </>
                 ) : null}

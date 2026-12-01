@@ -5,7 +5,12 @@ import { BoostPayStore } from '../services/store';
 import { User } from '../types';
 import { useCurrency } from '../lib/currency';
 
-interface AgentOption { id: string; name: string; online?: boolean; lastSeenAt?: number; contacts?: { telegram: string; whatsapp: string; imo: string }; sourceCapEnabled?: boolean; sourceAvailableUsd?: number | null; sourceUnlimited?: boolean }
+interface AgentOption {
+  id: string; name: string; online?: boolean; lastSeenAt?: number;
+  contacts?: { telegram: string; whatsapp: string; imo: string };
+  sourceCapEnabled?: boolean; sourceAvailableUsd?: number | null;
+  sourceProfitGrowthUsd?: number; sourceLifetimeCapUsd?: number; sourceUnlimited?: boolean;
+}
 const hasAgentSourceCap = (agent: AgentOption | null | undefined, globalEnabled: boolean) => globalEnabled || !!agent?.sourceCapEnabled;
 interface AgentListResponse {
   success: boolean; enabled: boolean; feePercent: number; agentCapsEnabled?: boolean;
@@ -106,6 +111,12 @@ interface Props {
  */
 export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSuccess, initialView = 'PAY' }) => {
   const { price, currency } = useCurrency();
+  const sourceCapLabel = (agent: AgentOption | null | undefined, globalEnabled: boolean) => {
+    if (!hasAgentSourceCap(agent, globalEnabled)) return '';
+    if (agent?.sourceUnlimited) return ' · unlimited source cap';
+    const growth = Number(agent?.sourceProfitGrowthUsd) || 0;
+    return ` · ${price(Number(agent?.sourceAvailableUsd) || 0)} source left${growth > 0 ? ` · ${price(growth)} boost growth` : ''}`;
+  };
   // The amount is typed in the display currency; the server converts it to USD
   // before touching balances, exactly like a P2P send.
   const entryCode = currency && currency.code !== 'USD' ? currency.code : 'USD';
@@ -623,7 +634,7 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
                         {selectedAgent ? selectedAgent.name || selectedAgent.id : 'Select an agent'}
                       </span>
                       <span className="block truncate font-mono text-[9px] text-zinc-500">
-                        {selectedAgent ? `${selectedAgent.id}${data.fixedCashAgentId ? ' · fixed by admin' : selectedSourceCapEnabled ? selectedAgent.sourceUnlimited ? ' · unlimited source cap' : ` · ${price(Number(selectedAgent.sourceAvailableUsd) || 0)} source left` : ''}` : 'Search by agent ID or name'}
+                        {selectedAgent ? `${selectedAgent.id}${data.fixedCashAgentId ? ' · fixed by admin' : ''}${sourceCapLabel(selectedAgent, !!data.agentCapsEnabled)}` : 'Search by agent ID or name'}
                       </span>
                       {selectedAgent ? <span className={`block text-[9px] font-semibold ${selectedAgent.online ? 'text-emerald-400' : 'text-zinc-500'}`}>{agentStatus(selectedAgent, nowTs)}</span> : null}
                     </span>
@@ -676,7 +687,7 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
                               <span className="min-w-0 flex-1">
                                 <span className="block truncate text-[12px] font-bold text-white">{a.name || a.id}</span>
                                 <span className="block font-mono text-[9px] text-zinc-500">
-                                  {a.id}{hasAgentSourceCap(a, !!data?.agentCapsEnabled) ? a.sourceUnlimited ? ' · unlimited source cap' : ` · ${price(Number(a.sourceAvailableUsd) || 0)} left` : ''}
+                                  {a.id}{sourceCapLabel(a, !!data?.agentCapsEnabled)}
                                 </span>
                                 <span className={`flex items-center gap-1 text-[10px] font-semibold ${a.online ? 'text-emerald-400' : 'text-zinc-500'}`}>
                                   <span className={`h-1.5 w-1.5 rounded-full ${a.online ? 'bg-emerald-400' : 'bg-zinc-600'}`} />{agentStatus(a, nowTs)}
@@ -712,7 +723,7 @@ export const AgentPayModal: FC<Props> = ({ isOpen, onClose, currentUser, onSucce
                       </div>
                       {selectedSourceCapEnabled && selectedAgent ? (
                         <div className="mt-1 text-[9px] text-emerald-200/70">
-                          {selectedAgent.sourceUnlimited ? 'Single-agent exception: no source cap for this agent.' : `Remaining deposit-source allowance: ${price(Number(selectedAgent.sourceAvailableUsd) || 0)}.`}
+                          {selectedAgent.sourceUnlimited ? 'Single-agent exception: no source cap for this agent.' : `Remaining deposit-source allowance: ${price(Number(selectedAgent.sourceAvailableUsd) || 0)}.${Number(selectedAgent.sourceProfitGrowthUsd) > 0 ? ` Boost-profit growth added: ${price(Number(selectedAgent.sourceProfitGrowthUsd) || 0)}.` : ''}`}
                         </div>
                       ) : null}
                     </div>
