@@ -21,7 +21,7 @@ import {
   ensureWithdrawalPolicy, normalizeWithdrawalPolicy,
   methodSourceLimit, agentSourceLimit, methodWithdrawalSourceInfo, withdrawalMethodAvailability,
   userWithdrawalControlsOf, isUserWithdrawalMethodVisible, preferredCashAgentIdOf, fixedCashAgentIdOf, isCashAgentWithdrawalVisible,
-  isCashAgentId, isWalletAgentId, recordSourceProfitGrowth,
+  isCashAgentId, isWalletAgentId, recordSourceProfitGrowth, recordBoostYieldSourceProfitGrowth,
 } from './withdrawal-policy';
 import { parseSms, normalizeTrxId } from './sms-parse';
 import { normalizeAgentContacts, publicAgentContacts } from './agent-contacts';
@@ -3862,9 +3862,10 @@ setInterval(() => {
             const expectedBal = priorBal + finalYield;
             user.balance = expectedBal;
             user.lifetimeProfit = (Number(user.lifetimeProfit) || 0) + finalYield;
-            // Each existing deposit method/agent gets this newly earned profit
-            // added to its source allowance; old lifetimeProfit is not backfilled.
-            recordSourceProfitGrowth(db, user.id, finalYield);
+            // Allocate only this new boost-yield credit pro-rata across unique
+            // credited deposit lots by remaining principal. No historical yield
+            // is backfilled; referral commissions retain the full-source rule below.
+            recordBoostYieldSourceProfitGrowth(db, user.id, finalYield);
             // verify balanceAfter
             if (Math.abs(Number(user.balance) - expectedBal) > 1e-6) {
               console.error(`[ticker] balanceAfter mismatch user ${user.id} expected ${expectedBal} got ${user.balance} — correcting`);

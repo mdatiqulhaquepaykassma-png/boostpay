@@ -161,35 +161,85 @@ function walletAgentIdFromReview(db: any, row: any): string {
   return agent ? keyOf(agent.id) : '';
 }
 
+export type DepositSourceLot = {
+  /** Stable request/ledger key for this one credited deposit. */
+  id: string;
+  timestamp: number;
+  creditedUsd: number;
+  /** Remaining principal after pro-rata Send Money deductions from AGT lots. */
+  remainingUsd: number;
+  methodId: string;
+  agentId: string;
+};
+
 export type DepositSources = {
   methods: Map<string, number>;
   agents: Map<string, number>;
   /** Wallet-agent source amounts, keyed by payment method, then wallet-agent ID. */
   walletAgentsByMethod: Map<string, Map<string, number>>;
+  /** Unique credited deposits; a deposit attributed to both a method and WAG is still one lot. */
+  lots: DepositSourceLot[];
 };
 
+function timestampOf(...values: any[]): number {
+  for (const value of values) {
+    const numeric = Number(value);
+    if (Number.isFinite(numeric) && numeric > 0) return numeric;
+    if (typeof value === 'string' && value.trim()) {
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  return 0;
+}
+
+const SOURCE_UNIT = 100_000_000n;
+function sourceUnits(value: number): bigint {
+  return BigInt(Math.round(round8(value) * Number(SOURCE_UNIT)));
+}
+function sourceUsd(units: bigint): number {
+  return round8(Number(units) / Number(SOURCE_UNIT));
+}
+
+/** Allocate integer 1e-8 USD units by largest remainder; shares sum exactly to totalUnits. */
+function allocateProRataUnits(totalUnits: bigint, weights: bigint[]): bigint[] {
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0n);
+  if (totalUnits <= 0n || totalWeight <= 0n || weights.length === 0) return weights.map(() => 0n);
+  const shares = weights.map((weight) => totalUnits * weight / totalWeight);
+  const remainders = weights.map((weight, index) => ({
+    index,
+    remainder: (totalUnits * weight) % totalWeight,
+  })).sort((a, b) => a.remainder === b.remainder
+    ? a.index - b.index
+    : a.remainder > b.remainder ? -1 : 1);
+  let left = totalUnits - shares.reduce((sum, share) => sum + share, 0n);
+  for (let i = 0; left > 0n && remainders.length > 0; i++, left--) {
+    shares[remainders[i % remainders.length].index] += 1n;
+  }
+  return shares;
+}
+
 /**
- * Collect only money that has actually been credited. Requests that are pending
- * or rejected do not create source allowance. A linked transaction is skipped
- * because the approved request is the canonical source row.
+ * Collect one lot per credited deposit. A method deposit attributed to a WAG is
+ * one economic lot with two source labels, not two weights in yield allocation.
+ * P2P Send Money reduces only AGT lots, pro-rata across the AGT principal that
+ * existed when each send was made; the send can never consume a later deposit.
  */
 export function collectDepositSources(db: any, userId: any): DepositSources {
   const uid = keyOf(userId);
-  const methods = new Map<string, number>();
-  const agents = new Map<string, number>();
-  const walletAgentsByMethod = new Map<string, Map<string, number>>();
+  const lots: DepositSourceLot[] = [];
+  const seenLotIds = new Set<string>();
   const creditedRequestIds = new Set<string>();
   const linkedTransactionIds = new Set<string>();
   const requests = Array.isArray(db?.depositRequests) ? db.depositRequests : [];
+  const transactions = Array.isArray(db?.transactions) ? db.transactions : [];
+  const transactionById = new Map<string, any>();
+  for (const tx of transactions) if (tx?.id !== undefined) transactionById.set(keyOf(tx.id), tx);
 
-  const addWalletAgentMethodSource = (methodId: string, agentId: string, amount: number) => {
-    if (!isWalletAgentId(agentId)) return;
-    let byAgent = walletAgentsByMethod.get(methodId);
-    if (!byAgent) {
-      byAgent = new Map<string, number>();
-      walletAgentsByMethod.set(methodId, byAgent);
-    }
-    addAmount(byAgent, agentId, amount);
+  const addLot = (lot: DepositSourceLot) => {
+    if (!lot.id || seenLotIds.has(lot.id) || lot.creditedUsd <= 0) return;
+    seenLotIds.add(lot.id);
+    lots.push({ ...lot, remainingUsd: round8(lot.creditedUsd) });
   };
 
   for (const row of requests) {
@@ -198,46 +248,97 @@ export function collectDepositSources(db: any, userId: any): DepositSources {
     const methodId = keyOf(row.methodId);
     const amount = amountOf(row.amountUsd);
     if (!methodId || amount <= 0) continue;
-    addAmount(methods, methodId, amount);
-    const sourceAgentId = walletAgentIdFromReview(db, row);
-    if (sourceAgentId) {
-      addAmount(agents, sourceAgentId, amount);
-      addWalletAgentMethodSource(methodId, sourceAgentId, amount);
-    }
-    if (row.id) creditedRequestIds.add(keyOf(row.id));
-    if (row.txId) linkedTransactionIds.add(keyOf(row.txId));
+    const requestId = keyOf(row.id);
+    const txId = keyOf(row.txId);
+    const linkedTx = txId ? transactionById.get(txId) : undefined;
+    const id = `REQ:${requestId || txId}`;
+    if (requestId) creditedRequestIds.add(requestId);
+    if (txId) linkedTransactionIds.add(txId);
+    addLot({
+      id,
+      timestamp: timestampOf(linkedTx?.timestamp, row.reviewedAt, row.updatedAt, row.createdAt, row.timestamp),
+      creditedUsd: round8(amount), remainingUsd: round8(amount),
+      methodId,
+      agentId: walletAgentIdFromReview(db, row),
+    });
   }
 
-  const transactions = Array.isArray(db?.transactions) ? db.transactions : [];
-  for (const tx of transactions) {
-    if (keyOf(tx.userId) !== uid) continue;
+  transactions.forEach((tx: any) => {
+    if (keyOf(tx.userId) !== uid) return;
     const type = String(tx.type || '').toUpperCase();
     if (type === 'AGENT_TRANSFER_RECEIVED') {
       const agentId = keyOf(tx.agentId || tx.senderId || tx.metadata?.agentId);
-      if (agentId) addAmount(agents, agentId, tx.amount);
-      continue;
+      const amount = amountOf(tx.amount);
+      if (!agentId || amount <= 0) return;
+      addLot({
+        id: `AGT:${keyOf(tx.id)}`,
+        timestamp: timestampOf(tx.timestamp, tx.createdAt),
+        creditedUsd: round8(amount), remainingUsd: round8(amount), methodId: '', agentId,
+      });
+      return;
     }
-    if (type !== 'DEPOSIT') continue;
+    if (type !== 'DEPOSIT') return;
     const status = String(tx.status || '').toUpperCase();
     // A legacy DEPOSIT row without a status is treated as credited (older
     // successful callbacks had no status field), but explicit non-success rows
-    // must never create withdrawal allowance.
-    if (status && !['CREDITED', 'APPROVED', 'COMPLETED', 'SUCCESS', 'SUCCEEDED', 'SUCCESSFUL'].includes(status)) continue;
-    if (linkedTransactionIds.has(keyOf(tx.id))) continue;
+    // must never create source allowance.
+    if (status && !['CREDITED', 'APPROVED', 'COMPLETED', 'SUCCESS', 'SUCCEEDED', 'SUCCESSFUL'].includes(status)) return;
+    if (linkedTransactionIds.has(keyOf(tx.id))) return;
     const linkedDepositId = keyOf(tx.metadata?.depositId || tx.depositId || '');
-    if (linkedDepositId && creditedRequestIds.has(linkedDepositId)) continue;
-    if (creditedRequestIds.has(keyOf(tx.referenceId))) continue;
+    if (linkedDepositId && creditedRequestIds.has(linkedDepositId)) return;
+    if (creditedRequestIds.has(keyOf(tx.referenceId))) return;
     const methodId = keyOf(tx.methodId || tx.metadata?.methodId);
-    if (!methodId) continue; // do not guess a source for legacy/unattributed deposits
-    addAmount(methods, methodId, tx.amount);
+    const amount = amountOf(tx.amount);
+    if (!methodId || amount <= 0) return; // do not guess a source for legacy/unattributed deposits
     const agentId = keyOf(tx.sourceAgentId || tx.agentId || tx.metadata?.sourceAgentId || tx.metadata?.agentId);
-    if (agentId) {
-      addAmount(agents, agentId, tx.amount);
-      addWalletAgentMethodSource(methodId, agentId, amountOf(tx.amount));
-    }
+    addLot({
+      id: `DEPOSIT:${keyOf(tx.id)}`,
+      timestamp: timestampOf(tx.timestamp, tx.createdAt),
+      creditedUsd: round8(amount), remainingUsd: round8(amount), methodId, agentId,
+    });
+  });
+
+  // Transactions are newest-first. Apply each successful user Send Money debit
+  // to the AGT deposits that already existed at that timestamp, pro-rata.
+  const sends: Array<{ amount: number; timestamp: number; index: number }> = [];
+  transactions.forEach((tx: any, index: number) => {
+    if (keyOf(tx.userId) !== uid || String(tx.type || '').toUpperCase() !== 'TRANSFER_SENT') return;
+    const amount = amountOf(tx.amount);
+    const timestamp = timestampOf(tx.timestamp, tx.createdAt);
+    if (amount > 0 && timestamp > 0) sends.push({ amount, timestamp, index });
+  });
+  sends.sort((a, b) => a.timestamp - b.timestamp || b.index - a.index);
+  for (const send of sends) {
+    const eligibleLots = lots.filter((lot) => isCashAgentId(lot.agentId)
+      && lot.timestamp <= send.timestamp && sourceUnits(lot.remainingUsd) > 0n);
+    if (!eligibleLots.length) continue;
+    const weights = eligibleLots.map((lot) => sourceUnits(lot.remainingUsd));
+    const totalPrincipal = weights.reduce((sum, weight) => sum + weight, 0n);
+    const deduction = sourceUnits(send.amount) < totalPrincipal ? sourceUnits(send.amount) : totalPrincipal;
+    const deductions = allocateProRataUnits(deduction, weights);
+    eligibleLots.forEach((lot, index) => {
+      lot.remainingUsd = sourceUsd(weights[index] - deductions[index]);
+    });
   }
 
-  return { methods, agents, walletAgentsByMethod };
+  const methods = new Map<string, number>();
+  const agents = new Map<string, number>();
+  const walletAgentsByMethod = new Map<string, Map<string, number>>();
+  for (const lot of lots) {
+    const amount = amountOf(lot.remainingUsd);
+    if (amount <= 0) continue;
+    addAmount(methods, lot.methodId, amount);
+    addAmount(agents, lot.agentId, amount);
+    if (isWalletAgentId(lot.agentId) && lot.methodId) {
+      let byAgent = walletAgentsByMethod.get(lot.methodId);
+      if (!byAgent) {
+        byAgent = new Map<string, number>();
+        walletAgentsByMethod.set(lot.methodId, byAgent);
+      }
+      addAmount(byAgent, lot.agentId, amount);
+    }
+  }
+  return { methods, agents, walletAgentsByMethod, lots };
 }
 
 export type SourceProfitGrowthKind = 'method' | 'agent';
@@ -251,11 +352,38 @@ export function sourceProfitGrowthUsdOf(user: any, kind: SourceProfitGrowthKind,
   return Number.isFinite(amount) && amount > 0 ? round8(amount) : 0;
 }
 
+type SourceProfitGrowthMaps = {
+  methods: Record<string, number>;
+  agents: Record<string, number>;
+  /** New boost yield is recorded against the stable ID of each credited deposit lot. */
+  depositLots: Record<string, number>;
+};
+
+function sourceProfitGrowthMapsOf(user: any): SourceProfitGrowthMaps {
+  const raw = user?.withdrawalSourceProfitGrowthUsd && typeof user.withdrawalSourceProfitGrowthUsd === 'object'
+    && !Array.isArray(user.withdrawalSourceProfitGrowthUsd) ? user.withdrawalSourceProfitGrowthUsd : {};
+  const normalize = (value: any, validId: (id: string) => boolean) => {
+    const out: Record<string, number> = {};
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return out;
+    for (const [rawId, rawValue] of Object.entries(value)) {
+      const id = keyOf(rawId);
+      const amount = Number(rawValue);
+      if (!validId(id) || !Number.isFinite(amount) || amount <= 0) continue;
+      out[id] = round8(amount);
+    }
+    return out;
+  };
+  return {
+    methods: normalize(raw.methods, (id) => /^PM-[A-Z0-9_-]{1,64}$/i.test(id)),
+    agents: normalize(raw.agents, (id) => isCashAgentId(id) || isWalletAgentId(id)),
+    depositLots: normalize(raw.depositLots, (id) => /^(?:REQ|DEPOSIT|AGT):[^\s]{1,200}$/.test(id)),
+  };
+}
+
 /**
- * Add a newly withdrawable lifetime-profit increment to every payment method
- * and source agent this user has already been credited through. The maps start
- * empty after deployment, so pre-deployment profit is deliberately excluded;
- * a source first credited later only receives future increments.
+ * Referral commissions keep the existing rule: the full new commission grows
+ * every method/agent source already credited to that user. This is future-only;
+ * historical lifetimeProfit is never used to seed either aggregate map.
  */
 export function recordSourceProfitGrowth(db: any, userId: any, rawAmount: any): { methods: string[]; agents: string[] } {
   const amount = round8(amountOf(rawAmount));
@@ -264,39 +392,74 @@ export function recordSourceProfitGrowth(db: any, userId: any, rawAmount: any): 
   if (!user) return { methods: [], agents: [] };
 
   const sources = collectDepositSources(db, userId);
-  const rawGrowth = user.withdrawalSourceProfitGrowthUsd && typeof user.withdrawalSourceProfitGrowthUsd === 'object'
-    && !Array.isArray(user.withdrawalSourceProfitGrowthUsd) ? user.withdrawalSourceProfitGrowthUsd : {};
-  const normalizeGrowthMap = (raw: any, validId: (id: string) => boolean) => {
-    const out: Record<string, number> = {};
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-    for (const [rawId, rawValue] of Object.entries(raw)) {
-      const id = keyOf(rawId);
-      const value = Number(rawValue);
-      if (!validId(id) || !Number.isFinite(value) || value <= 0) continue;
-      out[id] = round8(value);
-    }
-    return out;
-  };
-  const methodGrowth = normalizeGrowthMap(rawGrowth.methods, (id) => /^PM-[A-Z0-9_-]{1,64}$/i.test(id));
-  const agentGrowth = normalizeGrowthMap(rawGrowth.agents, (id) => isCashAgentId(id) || isWalletAgentId(id));
+  const growth = sourceProfitGrowthMapsOf(user);
   const creditedMethods: string[] = [];
   const creditedAgents: string[] = [];
-
   for (const id of sources.methods.keys()) {
     if (!/^PM-[A-Z0-9_-]{1,64}$/i.test(id)) continue;
-    methodGrowth[id] = round8((methodGrowth[id] || 0) + amount);
+    growth.methods[id] = round8((growth.methods[id] || 0) + amount);
     creditedMethods.push(id);
   }
   for (const id of sources.agents.keys()) {
     if (!isCashAgentId(id) && !isWalletAgentId(id)) continue;
-    agentGrowth[id] = round8((agentGrowth[id] || 0) + amount);
+    growth.agents[id] = round8((growth.agents[id] || 0) + amount);
     creditedAgents.push(id);
   }
-
   if (creditedMethods.length || creditedAgents.length) {
-    user.withdrawalSourceProfitGrowthUsd = { methods: methodGrowth, agents: agentGrowth };
+    user.withdrawalSourceProfitGrowthUsd = growth;
   }
   return { methods: creditedMethods, agents: creditedAgents };
+}
+
+/**
+ * Allocate each future boost-yield credit across unique credited deposit lots
+ * in proportion to their remaining principal. A WAG deposit tied to both a
+ * method and an agent is weighted once, then its allocated share updates both
+ * matching source caps. Existing growth is preserved but never backfilled into
+ * the per-deposit map.
+ */
+export function recordBoostYieldSourceProfitGrowth(
+  db: any,
+  userId: any,
+  rawAmount: any,
+): { methods: string[]; agents: string[]; depositLots: string[] } {
+  const amount = round8(amountOf(rawAmount));
+  if (amount <= 0) return { methods: [], agents: [], depositLots: [] };
+  const user = (Array.isArray(db?.users) ? db.users : []).find((row: any) => keyOf(row.id) === keyOf(userId));
+  if (!user) return { methods: [], agents: [], depositLots: [] };
+
+  const lots = collectDepositSources(db, userId).lots
+    .filter((lot) => lot.remainingUsd > 0 && (/^PM-[A-Z0-9_-]{1,64}$/i.test(lot.methodId)
+      || isCashAgentId(lot.agentId) || isWalletAgentId(lot.agentId)));
+  if (!lots.length) return { methods: [], agents: [], depositLots: [] };
+  const weights = lots.map((lot) => sourceUnits(lot.remainingUsd));
+  const shares = allocateProRataUnits(sourceUnits(amount), weights);
+  const growth = sourceProfitGrowthMapsOf(user);
+  const creditedMethods = new Set<string>();
+  const creditedAgents = new Set<string>();
+  const creditedLots: string[] = [];
+
+  lots.forEach((lot, index) => {
+    const share = sourceUsd(shares[index]);
+    if (share <= 0) return;
+    growth.depositLots[lot.id] = round8((growth.depositLots[lot.id] || 0) + share);
+    creditedLots.push(lot.id);
+    if (/^PM-[A-Z0-9_-]{1,64}$/i.test(lot.methodId)) {
+      growth.methods[lot.methodId] = round8((growth.methods[lot.methodId] || 0) + share);
+      creditedMethods.add(lot.methodId);
+    }
+    if (isCashAgentId(lot.agentId) || isWalletAgentId(lot.agentId)) {
+      growth.agents[lot.agentId] = round8((growth.agents[lot.agentId] || 0) + share);
+      creditedAgents.add(lot.agentId);
+    }
+  });
+
+  if (creditedLots.length) user.withdrawalSourceProfitGrowthUsd = growth;
+  return {
+    methods: Array.from(creditedMethods),
+    agents: Array.from(creditedAgents),
+    depositLots: creditedLots,
+  };
 }
 
 function isCommittedWithdrawal(row: any): boolean {

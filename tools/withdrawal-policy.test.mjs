@@ -5,6 +5,7 @@ import {
   agentSourceLimit,
   collectDepositSources,
   recordSourceProfitGrowth,
+  recordBoostYieldSourceProfitGrowth,
   methodSourceLimit,
   methodWithdrawalSourceInfo,
   isWithdrawalMethodAvailable,
@@ -226,7 +227,7 @@ test('per-user method caps reduce lifetime allowance, count existing reservation
   assert.equal(isWithdrawalMethodAvailable(db, 'u1', { id: 'PM-A', category: 'EWALLET' }), false);
 });
 
-test('each new withdrawable profit increment grows every previously credited method and agent source', () => {
+test('referral commission growth keeps the existing full-growth-per-eligible-source rule', () => {
   const db = fixture({
     paymentMeta: { withdrawalPolicy: { ...DEFAULT_WITHDRAWAL_POLICY, singleMethodUnlimited: false, singleAgentUnlimited: false } },
     users: [{ id: 'u1', lifetimeProfit: 500, withdrawalControls: {
@@ -264,6 +265,104 @@ test('each new withdrawable profit increment grows every previously credited met
   db.agentPayouts.push({ id: 'P-WAG-A', userId: 'u1', agentId: 'WAG-A', amount: 20, status: 'PENDING' });
   assert.equal(methodSourceLimit(db, 'u1', 'PM-A').availableUsd, 220);
   assert.equal(agentSourceLimit(db, 'u1', 'WAG-A').availableUsd, 220, 'method and agent reservations are deducted from their matching source caps');
+});
+
+test('future boost yield is prorated across unique deposit lots and credited only to each lot’s linked sources', () => {
+  const db = fixture({
+    users: [{ id: 'u1', lifetimeProfit: 500 }],
+    depositRequests: [
+      approvedDeposit('D1', 'PM-A', 40, 'WAG-A'),
+      approvedDeposit('D2', 'PM-B', 60, 'WAG-B'),
+    ],
+    transactions: [
+      { id: 'TX-AGT-A', userId: 'u1', type: 'AGENT_TRANSFER_RECEIVED', amount: 40, agentId: 'AGT-A', timestamp: 100 },
+      { id: 'TX-AGT-B', userId: 'u1', type: 'AGENT_TRANSFER_RECEIVED', amount: 60, agentId: 'AGT-B', timestamp: 200 },
+    ],
+  });
+
+  const lots = collectDepositSources(db, 'u1').lots;
+  assert.equal(lots.length, 4, 'a method+WAG deposit is one economic deposit lot');
+  const credited = recordBoostYieldSourceProfitGrowth(db, 'u1', 20);
+  assert.deepEqual(credited, {
+    methods: ['PM-A', 'PM-B'],
+    agents: ['WAG-A', 'WAG-B', 'AGT-A', 'AGT-B'],
+    depositLots: ['REQ:D1', 'REQ:D2', 'AGT:TX-AGT-A', 'AGT:TX-AGT-B'],
+  });
+  const growth = db.users[0].withdrawalSourceProfitGrowthUsd;
+  assert.deepEqual(growth.depositLots, {
+    'REQ:D1': 4, 'REQ:D2': 6, 'AGT:TX-AGT-A': 4, 'AGT:TX-AGT-B': 6,
+  });
+  assert.deepEqual(growth.methods, { 'PM-A': 4, 'PM-B': 6 });
+  assert.deepEqual(growth.agents, { 'WAG-A': 4, 'WAG-B': 6, 'AGT-A': 4, 'AGT-B': 6 });
+  assert.equal(methodSourceLimit(db, 'u1', 'PM-A').profitGrowthUsd, 4);
+  assert.equal(agentSourceLimit(db, 'u1', 'WAG-A').profitGrowthUsd, 4);
+});
+
+test('Send Money reduces AGT principal pro-rata across deposits that already existed, not methods or later AGT deposits', () => {
+  const db = fixture({
+    depositRequests: [approvedDeposit('D1', 'PM-A', 40, 'WAG-A')],
+    transactions: [
+      { id: 'TX-SEND-EARLY', userId: 'u1', type: 'TRANSFER_SENT', amount: 10, timestamp: 50 },
+      { id: 'TX-AGT-A', userId: 'u1', type: 'AGENT_TRANSFER_RECEIVED', amount: 40, agentId: 'AGT-A', timestamp: 100 },
+      { id: 'TX-AGT-B', userId: 'u1', type: 'AGENT_TRANSFER_RECEIVED', amount: 60, agentId: 'AGT-B', timestamp: 200 },
+      { id: 'TX-SEND', userId: 'u1', type: 'TRANSFER_SENT', amount: 50, timestamp: 300 },
+      { id: 'TX-AGT-C', userId: 'u1', type: 'AGENT_TRANSFER_RECEIVED', amount: 25, agentId: 'AGT-C', timestamp: 400 },
+    ],
+  });
+
+  const sources = collectDepositSources(db, 'u1');
+  assert.equal(sources.methods.get('PM-A'), 40, 'the selected Send Money rule reduces AGT deposits only');
+  assert.equal(sources.agents.get('WAG-A'), 40);
+  assert.equal(sources.agents.get('AGT-A'), 20);
+  assert.equal(sources.agents.get('AGT-B'), 30);
+  assert.equal(sources.agents.get('AGT-C'), 25, 'the send predates this deposit, so it cannot consume it');
+  assert.deepEqual(sources.lots.filter((lot) => lot.agentId.startsWith('AGT-')).map((lot) => [lot.id, lot.remainingUsd]), [
+    ['AGT:TX-AGT-A', 20], ['AGT:TX-AGT-B', 30], ['AGT:TX-AGT-C', 25],
+  ]);
+});
+
+test('later deposits receive no earlier boost growth; referral growth stays full-source and preserves lot records', () => {
+  const db = fixture({
+    users: [{ id: 'u1', lifetimeProfit: 500 }],
+    depositRequests: [approvedDeposit('D1', 'PM-A', 100, 'WAG-A')],
+  });
+
+  assert.equal(methodSourceLimit(db, 'u1', 'PM-A').profitGrowthUsd, 0, 'historical lifetimeProfit is not backfilled');
+  recordBoostYieldSourceProfitGrowth(db, 'u1', 10);
+  db.depositRequests.push(approvedDeposit('D2', 'PM-B', 100, 'WAG-B'));
+  assert.equal(methodSourceLimit(db, 'u1', 'PM-B').profitGrowthUsd, 0, 'a newly credited deposit gets no prior yield share');
+  assert.equal(db.users[0].withdrawalSourceProfitGrowthUsd.depositLots['REQ:D2'], undefined);
+
+  recordBoostYieldSourceProfitGrowth(db, 'u1', 20);
+  let growth = db.users[0].withdrawalSourceProfitGrowthUsd;
+  assert.equal(growth.depositLots['REQ:D1'], 20);
+  assert.equal(growth.depositLots['REQ:D2'], 10);
+  assert.equal(growth.methods['PM-A'], 20);
+  assert.equal(growth.methods['PM-B'], 10);
+
+  recordSourceProfitGrowth(db, 'u1', 5); // referral commission: retain the old full-source rule
+  growth = db.users[0].withdrawalSourceProfitGrowthUsd;
+  assert.equal(growth.methods['PM-A'], 25);
+  assert.equal(growth.methods['PM-B'], 15);
+  assert.equal(growth.agents['WAG-A'], 25);
+  assert.equal(growth.agents['WAG-B'], 15);
+  assert.equal(growth.depositLots['REQ:D1'], 20, 'referral growth does not rewrite per-deposit boost-yield history');
+  assert.equal(growth.depositLots['REQ:D2'], 10);
+});
+
+test('new boost allocation preserves previously recorded aggregate growth without reassigning it to old lots', () => {
+  const db = fixture({
+    users: [{ id: 'u1', withdrawalSourceProfitGrowthUsd: {
+      methods: { 'PM-A': 7 }, agents: { 'WAG-A': 8 },
+    } }],
+    depositRequests: [approvedDeposit('D1', 'PM-A', 10, 'WAG-A')],
+  });
+
+  recordBoostYieldSourceProfitGrowth(db, 'u1', 2);
+  const growth = db.users[0].withdrawalSourceProfitGrowthUsd;
+  assert.equal(growth.methods['PM-A'], 9);
+  assert.equal(growth.agents['WAG-A'], 10);
+  assert.equal(growth.depositLots['REQ:D1'], 2);
 });
 
 test('per-user AGT lifetime source caps can raise or lower remaining allowance and still count reservations', () => {

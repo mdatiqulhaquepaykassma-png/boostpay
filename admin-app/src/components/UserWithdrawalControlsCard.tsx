@@ -172,7 +172,7 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
             <ShieldCheck className="h-4 w-4 text-violet-300" /> Per-user withdrawal controls
           </h4>
           <p className="mt-1 text-[10px] leading-relaxed text-zinc-400">
-            These controls affect User #{userId} only. Each source’s base (credited principal or Admin base) grows with boost yield and referral commissions earned after this release and after that source is first credited. Payment-method bases stay within credited principal; AGT Admin bases may be higher or lower. Wallet balance and global boosted-withdrawal limits remain separate.
+            These controls affect User #{userId} only. Each future boost-yield credit is shared across unique credited deposit lots in proportion to remaining principal; a lot linked to both a method and WAG is counted once. Its share updates only the linked source caps. Referral commissions keep the existing full-growth-per-eligible-source rule. Send Money reduces AGT deposit principal pro-rata. Existing earnings are not backfilled. Payment-method bases stay within credited principal; AGT Admin bases may be higher or lower. Wallet balance and global boosted-withdrawal limits remain separate.
           </p>
         </div>
         <button type="button" onClick={() => void load()} disabled={loading || saving}
@@ -265,7 +265,7 @@ export const UserWithdrawalControlsCard: FC<{ userId: string; className?: string
                   <div className="mt-2 border-t border-zinc-800/80 pt-2">
                     <div className="text-[9px] font-bold text-zinc-200">Cash Agent source controls (AGT)</div>
                     <p className="mt-1 text-[8px] leading-relaxed text-zinc-500">
-                      Each credited AGT receives future boost yield and referral-profit growth. Set an Admin base allowance above or below credited source; growth is added on top. Blank restores credited principal as the base. This does not add wallet balance.
+                      Future boost yield is shared across all credited deposit lots by remaining principal, so each AGT receives only its allocated share. Referral commissions keep the existing rule. Send Money reduces AGT deposit principal pro-rata. Set an Admin base allowance above or below the credited AGT source; growth is added on top. Blank restores the credited-source base. This does not add wallet balance.
                     </p>
                     {cashAgents.length ? (
                       <div className="mt-2 space-y-2">
