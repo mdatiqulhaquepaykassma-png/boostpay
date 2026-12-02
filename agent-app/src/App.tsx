@@ -3,7 +3,7 @@ import { PushBell } from './push/PushBell';
 import {
   ArrowDownLeft, ArrowUpRight, BadgeCheck, Banknote, Check, ChevronRight, CircleDollarSign,
   Copy, History, Home, Image as ImageIcon, KeyRound, LogOut, Lock, MailCheck, MessageSquare, Mic, Phone,
-  Receipt, Search, Send, ShieldCheck, Sparkles, Ticket, User, UserRound, Video, Wallet, X, Zap
+  Receipt, Search, Send, ShieldCheck, Sparkles, Ticket, User, UserRound, Users, Video, Wallet, X, Zap
 } from 'lucide-react';
 import { ChatComposer, ChatList, chatDay, ChatMessageLike, ChatSendPayload } from './ChatKit';
 import { AgentCallManager, startCallTo } from './CallOverlay';
@@ -15,7 +15,7 @@ const AGENT_KEY = 'bpa_agent_v1';
 
 type Agent = {
   id: string; name: string; email: string; balance: number; commissionLifetime: number;
-  sentTotal: number; receivedTotal: number; isActive: boolean; createdAt: number;
+  referralCommissionLifetime?: number; sentTotal: number; receivedTotal: number; isActive: boolean; createdAt: number;
   emailVerified?: boolean; emailVerifiedAt?: number; ownerManagementId?: string;
   contacts?: { telegram: string; whatsapp: string; imo: string };
 };
@@ -29,6 +29,15 @@ type MgmtMsg = ChatMessageLike & { managementId?: string; agentId?: string };
 type LedgerRow = {
   id: string; at: number; type: string; amount: number; fee: number; commission: number;
   balanceAfter: number; userId?: string; note?: string; actor?: string;
+  sourceAgentId?: string; level?: number; ratePercent?: number;
+};
+type AgentReferralData = {
+  enabled: boolean; code: string; link: string; ratePercent: number; dailyReferralLimit: number;
+  maxLevels: number; dailyCount: number; directCount: number; teamCount: number;
+  levelCounts: number[]; truncated: boolean; lifetimeEarned: number;
+  referrals: Array<{ agentId: string; name: string; createdAt: number; dayKey: string; earnedFromAgent: number; active: boolean }>;
+  recentCommissions: Array<{ id: string; sourceAgentId: string; sourceCommissionUsd: number; amountUsd: number; ratePercent: number; level: number; timestamp: number }>;
+  upline: { agentId: string; name: string; createdAt: number } | null;
 };
 
 const timeAgo = (ts: number) => {
@@ -113,6 +122,9 @@ const LoginScreen: React.FC<{ onDone: (agent: Agent) => void; toast: (t: { type:
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
+  const [referralCode, setReferralCode] = useState(() => {
+    try { return new URLSearchParams(window.location.search).get('ref') || ''; } catch { return ''; }
+  });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [mode, setMode] = useState<'LOGIN' | 'FORGOT' | 'RESET' | 'SIGNUP'>(initialMode);
@@ -165,10 +177,17 @@ const LoginScreen: React.FC<{ onDone: (agent: Agent) => void; toast: (t: { type:
     if (password.length < 6) { setError('Password must be at least 6 characters.'); return; }
     setBusy(true);
     try {
-      const res = await api<{ token: string; agent: Agent }>('/api/agent/register', { method: 'POST', body: { email: local, password, name: name.trim() } });
+      const res = await api<{ token: string; agent: Agent; referral?: { applied: boolean; referrerId: string | null } }>('/api/agent/register', {
+        method: 'POST', body: { email: local, password, name: name.trim(), referralCode: referralCode.trim() }
+      });
       localStorage.setItem(TOKEN_KEY, res.token);
       localStorage.setItem(AGENT_KEY, JSON.stringify(res.agent));
-      toast({ type: 'ok', text: `Welcome, ${res.agent.name || res.agent.id}! Your agent account is ready.` });
+      toast({
+        type: 'ok',
+        text: res.referral?.applied
+          ? `Welcome! You joined under Agent ${res.referral.referrerId}.`
+          : `Welcome, ${res.agent.name || res.agent.id}! Your agent account is ready.`,
+      });
       onDone(res.agent);
     } catch (err: any) {
       setError(err?.message || 'Sign up failed.');
@@ -240,6 +259,9 @@ const LoginScreen: React.FC<{ onDone: (agent: Agent) => void; toast: (t: { type:
           <form onSubmit={submitSignup} className="space-y-3">
             <Field label="Your name or shop name" hint="Shown to customers when they chat with you.">
               <input className={inputCls} placeholder="e.g. Rahim Store" value={name} onChange={(e) => setName(e.target.value)} required />
+            </Field>
+            <Field label="Agent referral code (optional)" hint="Only an existing Agent ID can refer a new agent.">
+              <input className={inputCls} placeholder="e.g. AGT-123456" value={referralCode} onChange={(e) => setReferralCode(e.target.value)} autoCapitalize="characters" />
             </Field>
             <Field label="Gmail username" hint="Only @gmail.com — type the part before @ (example: agentname)">
               <div className="flex items-center gap-1.5 rounded-2xl border border-zinc-800 bg-zinc-950 px-4 focus-within:border-amber-500/70">
@@ -359,6 +381,88 @@ const AgentCurrencyPicker: React.FC = () => {
 };
 
 /* ── home ───────────────────────────────────────────────────────────────── */
+const AgentReferralsScreen: React.FC<{
+  data: AgentReferralData | null; loading: boolean; onCopy: (value: string) => void; onRefresh: () => void;
+}> = ({ data, loading, onCopy, onRefresh }) => {
+  const { fmt: money } = useCurrency();
+  const levels = Array.from({ length: Math.min(4, Math.max(1, data?.maxLevels || 1)) }, (_, i) => ({
+    level: i + 1,
+    rate: Number(((data?.ratePercent || 0) / Math.pow(2, i)).toPrecision(5)),
+  }));
+  return (
+    <div className="space-y-3">
+      <Card className="border-amber-500/25 bg-gradient-to-br from-amber-500/[0.08] to-zinc-900/70">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-amber-300"><Users className="h-3.5 w-3.5" /> Agent referrals</div>
+            <p className="mt-1 text-[10px] leading-relaxed text-zinc-400">Invite agents with your code. You earn a share of their operational commission income—not their transfer amount.</p>
+          </div>
+          <button onClick={onRefresh} className="rounded-xl border border-zinc-700 bg-zinc-950/70 p-2 text-zinc-400" aria-label="Refresh referral information">
+            <History className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+        {data && !data.enabled ? (
+          <div className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[10px] font-semibold text-amber-200">Agent referrals are currently paused by Admin.</div>
+        ) : null}
+        <div className="mt-3 rounded-2xl border border-zinc-800 bg-zinc-950/75 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-[9px] font-bold uppercase tracking-wider text-zinc-500">Your agent referral code</div>
+              <div className="mt-1 font-mono text-lg font-black tracking-wide text-white">{data?.code || '—'}</div>
+            </div>
+            <button disabled={!data?.code} onClick={() => data?.code && onCopy(data.code)} className="flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-2 text-[10px] font-black text-zinc-950 disabled:opacity-50"><Copy className="h-3.5 w-3.5" /> Copy code</button>
+          </div>
+          <div className="mt-3 flex items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900 px-2.5 py-2">
+            <div className="min-w-0 flex-1 break-all text-[9px] leading-relaxed text-zinc-400">{data?.link || 'Loading referral link…'}</div>
+            <button disabled={!data?.link} onClick={() => data?.link && onCopy(data.link)} className="shrink-0 rounded-lg border border-zinc-700 p-2 text-zinc-300 disabled:opacity-50" aria-label="Copy referral link"><Copy className="h-3.5 w-3.5" /></button>
+          </div>
+          {data?.upline ? <div className="mt-2 text-[9px] text-zinc-500">Referred by {data.upline.name || data.upline.agentId}</div> : null}
+        </div>
+      </Card>
+
+      <div className="grid grid-cols-2 gap-2">
+        <Card className="p-3"><div className="text-[9px] font-bold uppercase tracking-wider text-zinc-500">Referral earnings</div><div className="mt-1 text-lg font-black text-emerald-300">{money(data?.lifetimeEarned || 0)}</div></Card>
+        <Card className="p-3"><div className="text-[9px] font-bold uppercase tracking-wider text-zinc-500">Direct / team</div><div className="mt-1 text-lg font-black text-white">{data?.directCount ?? '—'} <span className="text-xs font-semibold text-zinc-500">/ {data?.teamCount ?? '—'}</span></div></Card>
+      </div>
+
+      <Card>
+        <div className="mb-2 flex items-center justify-between">
+          <div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Commission rates</div>
+          <div className="text-[9px] text-zinc-600">{data?.maxLevels || 0} levels configured</div>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          {levels.map((row) => <div key={row.level} className="rounded-xl bg-zinc-950 px-3 py-2 text-[10px]"><span className="text-zinc-500">Level {row.level}</span><span className="float-right font-black text-white">{row.rate}%</span></div>)}
+        </div>
+        <div className="mt-2 text-[9px] leading-relaxed text-zinc-600">Percentages are calculated from the referred agent’s actual earned transaction commission and halve at each level. Daily direct referrals: {data?.dailyCount ?? 0} / {data?.dailyReferralLimit ?? 0}.</div>
+      </Card>
+
+      <Card>
+        <div className="mb-2 flex items-center justify-between"><div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Your direct referrals</div><span className="text-[9px] text-zinc-600">{data?.referrals.length || 0} shown</span></div>
+        {loading && !data ? <div className="py-5 text-center text-[10px] text-zinc-600">Loading…</div> : data?.referrals.length ? (
+          <div className="divide-y divide-zinc-800/70">{data.referrals.slice(0, 8).map((row) => (
+            <div key={row.agentId} className="flex items-center justify-between gap-2 py-2.5">
+              <div className="min-w-0"><div className="truncate text-[10px] font-semibold text-white">{row.name || row.agentId}</div><div className="text-[9px] text-zinc-600">{row.agentId} · {row.createdAt ? new Date(row.createdAt).toLocaleDateString() : '—'}{!row.active ? ' · inactive' : ''}</div></div>
+              <div className="shrink-0 text-right"><div className="text-[10px] font-bold text-emerald-300">{money(row.earnedFromAgent)}</div><div className="text-[8px] text-zinc-600">earned to you</div></div>
+            </div>
+          ))}</div>
+        ) : <div className="py-5 text-center text-[10px] text-zinc-600">No agent referrals yet. Share your link to invite one.</div>}
+      </Card>
+
+      <Card>
+        <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-zinc-400">Recent referral commissions</div>
+        {data?.recentCommissions.length ? (
+          <div className="divide-y divide-zinc-800/70">{data.recentCommissions.slice(0, 8).map((row) => (
+            <div key={row.id} className="flex items-center justify-between gap-2 py-2.5">
+              <div className="min-w-0"><div className="truncate text-[10px] font-semibold text-white">Level {row.level} · Agent {row.sourceAgentId}</div><div className="text-[9px] text-zinc-600">{row.ratePercent}% of {money(row.sourceCommissionUsd)} operational commission · {row.timestamp ? timeAgo(row.timestamp) : ''}</div></div>
+              <div className="shrink-0 text-[10px] font-black text-emerald-300">+{money(row.amountUsd)}</div>
+            </div>
+          ))}</div>
+        ) : <div className="py-5 text-center text-[10px] text-zinc-600">No referral commissions yet.</div>}
+      </Card>
+    </div>
+  );
+};
+
 const HomeScreen: React.FC<{
   agent: Agent; settings: Settings; platform: any; onCopy: (v: string) => void; onGoto: (t: Tab) => void;
 }> = ({ agent, settings, platform, onCopy, onGoto }) => {
@@ -912,6 +1016,7 @@ const labelFor = (t: string) => ({
   MGMT_DEBIT: 'Collected by management',
   ADMIN_CREDIT: 'Admin credit',
   ADMIN_DEBIT: 'Admin debit',
+  AGENT_REFERRAL_COMMISSION: 'Referral commission',
   OPENING_BALANCE: 'Opening balance'
 } as Record<string, string>)[t] || t;
 
@@ -919,7 +1024,7 @@ const HistoryScreen: React.FC<{ rows: LedgerRow[]; loading: boolean }> = ({ rows
   const { fmt: money } = useCurrency();
   const [open, setOpen] = useState<LedgerRow | null>(null);
   const [q, setQ] = useState('');
-  const creditOf = (t: string) => ['USER_TO_AGENT', 'MGMT_CREDIT', 'ADMIN_CREDIT', 'OPENING_BALANCE'].includes(t);
+  const creditOf = (t: string) => ['USER_TO_AGENT', 'MGMT_CREDIT', 'ADMIN_CREDIT', 'AGENT_REFERRAL_COMMISSION', 'OPENING_BALANCE'].includes(t);
   const list = q.trim()
     ? rows.filter((r) => `${r.type} ${r.userId || ''} ${r.note || ''} ${r.id}`.toLowerCase().includes(q.trim().toLowerCase()))
     : rows;
@@ -958,7 +1063,7 @@ const HistoryScreen: React.FC<{ rows: LedgerRow[]; loading: boolean }> = ({ rows
                   <div className="shrink-0 text-right">
                     <div className={`text-[11px] font-black ${credit ? 'text-emerald-400' : 'text-amber-400'}`}>{credit ? '+' : '-'}{money(r.amount)}</div>
                     <div className="text-[9px] text-zinc-500">bal {money(r.balanceAfter)}</div>
-                    {r.commission > 0 ? <div className="text-[9px] font-semibold text-emerald-400/90">+{money(r.commission)} comm.</div> : null}
+                    {r.commission > 0 && r.type !== 'AGENT_REFERRAL_COMMISSION' ? <div className="text-[9px] font-semibold text-emerald-400/90">+{money(r.commission)} comm.</div> : null}
                   </div>
                 </button>
               );
@@ -993,7 +1098,8 @@ const HistoryScreen: React.FC<{ rows: LedgerRow[]; loading: boolean }> = ({ rows
                 ['Actor', open.actor ? String(open.actor) : '—'],
                 ['Amount', money(open.amount)],
                 ['User fee', money(open.fee || 0)],
-                ['Agent commission', money(open.commission || 0)],
+                [open.type === 'AGENT_REFERRAL_COMMISSION' ? 'Referral commission' : 'Agent commission', money(open.commission || 0)],
+                ...(open.type === 'AGENT_REFERRAL_COMMISSION' ? [['Source agent', open.sourceAgentId || open.actor || '—'], ['Referral level', String(open.level || '—')], ['Rate', `${open.ratePercent || 0}%`]] : []),
                 ['Balance after', money(open.balanceAfter)],
                 ['Note', open.note || '—']
               ].map(([k, v]) => (
@@ -1215,7 +1321,7 @@ const ProfileScreen: React.FC<{ agent: Agent; settings: Settings; onLogout: () =
 };
 
 /* ── app shell ──────────────────────────────────────────────────────────── */
-type Tab = 'HOME' | 'SEND' | 'RECEIVE' | 'CHATS' | 'HISTORY' | 'PROFILE';
+type Tab = 'HOME' | 'SEND' | 'RECEIVE' | 'CHATS' | 'HISTORY' | 'REFERRALS' | 'PROFILE';
 
 export default function App() {
   const { fmt: money } = useCurrency();
@@ -1231,6 +1337,8 @@ export default function App() {
   const [mgmtUnread, setMgmtUnread] = useState(0);
   const [loadingChats, setLoadingChats] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
+  const [referralData, setReferralData] = useState<AgentReferralData | null>(null);
+  const [loadingReferrals, setLoadingReferrals] = useState(false);
   const [tab, setTab] = useState<Tab>('HOME');
   const [toastState, setToastState] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const toast = useCallback((t: { type: 'ok' | 'err'; text: string }) => setToastState(t), []);
@@ -1253,6 +1361,14 @@ export default function App() {
       const res = await api<any>('/api/agent/history?limit=100');
       setHistory(res.history || []);
     } catch { /* ignore */ } finally { setLoadingHistory(false); }
+  }, []);
+
+  const loadReferrals = useCallback(async () => {
+    setLoadingReferrals(true);
+    try {
+      const res = await api<AgentReferralData>('/api/agent/referrals');
+      setReferralData(res);
+    } catch { /* keep the last successfully loaded referral view */ } finally { setLoadingReferrals(false); }
   }, []);
 
   const loadChats = useCallback(async (quiet = false) => {
@@ -1280,6 +1396,13 @@ export default function App() {
     const iv = window.setInterval(() => { void refresh(); void loadHistory(); void loadChats(); }, 20000);
     return () => window.clearInterval(iv);
   }, [token, refresh, loadHistory, loadChats]);
+
+  useEffect(() => {
+    if (!token || tab !== 'REFERRALS') return;
+    void loadReferrals();
+    const iv = window.setInterval(() => void loadReferrals(), 30000);
+    return () => window.clearInterval(iv);
+  }, [token, tab, loadReferrals]);
 
   // Only a visible agent app sends heartbeats: background polling alone does not
   // mean that the agent is available to customers.
@@ -1334,6 +1457,7 @@ export default function App() {
     { id: 'RECEIVE', label: 'Receive', icon: ArrowDownLeft },
     { id: 'CHATS', label: 'Chats', icon: MessageSquare },
     { id: 'HISTORY', label: 'History', icon: History },
+    { id: 'REFERRALS', label: 'Referrals', icon: Users },
     { id: 'PROFILE', label: 'Profile', icon: User }
   ];
 
@@ -1382,6 +1506,7 @@ export default function App() {
             />
           )}
           {tab === 'HISTORY' && <HistoryScreen rows={history} loading={loadingHistory} />}
+          {tab === 'REFERRALS' && <AgentReferralsScreen data={referralData} loading={loadingReferrals} onCopy={copy} onRefresh={() => void loadReferrals()} />}
           {tab === 'PROFILE' && <ProfileScreen agent={agent} settings={settings} onLogout={logout} toast={toast} onRefresh={() => void refresh()} />}
         </main>
 

@@ -25,6 +25,10 @@ import {
 } from './withdrawal-policy';
 import { parseSms, normalizeTrxId } from './sms-parse';
 import { normalizeAgentContacts, publicAgentContacts } from './agent-contacts';
+import {
+  agentReferralDailyCount, agentReferralNetworkStats, calculateAgentReferralCommissionShares,
+  createAgentReferralLink, ensureAgentReferralCollections, normalizeAgentReferralConfig,
+} from './agent-referrals';
 import { normalizeCommunityChannels, storedCommunityChannels } from './community-channels';
 import {
   ensurePayoutJobs, buildJob, claimNext, markResult, cancelJob, retryJob, matchDebit,
@@ -14694,6 +14698,7 @@ const paymentLocks = new Map<string, Promise<any>>();
     email: a.email || '',
     balance: round2(a.balance || 0),
     commissionLifetime: round2(a.commissionLifetime || 0),
+    referralCommissionLifetime: round2(a.referralCommissionLifetime || 0),
     sentTotal: round2(a.sentTotal || 0),
     receivedTotal: round2(a.receivedTotal || 0),
     isActive: a.isActive !== false,
@@ -14757,6 +14762,49 @@ const paymentLocks = new Map<string, Promise<any>>();
     db.agentLedger.unshift(row);
     if (db.agentLedger.length > 5000) db.agentLedger.length = 5000;
     return row;
+  }
+
+  /** Pay the configured multi-level share of an agent's earned transaction commission. */
+  function payAgentReferralCommissions(db: any, sourceAgentId: any, sourceCommissionUsd: any, sourceLedger: any) {
+    const sourceCommission = round2(Number(sourceCommissionUsd) || 0);
+    if (!(sourceCommission > 0) || !sourceLedger?.id) return [];
+    ensureAgentReferralCollections(db);
+    const shares = calculateAgentReferralCommissionShares(
+      db, String(sourceAgentId), sourceCommission, String(sourceLedger.id), Number(sourceLedger.at) || Date.now(),
+    );
+    if (!Array.isArray(db.agentReferralCommissions)) db.agentReferralCommissions = [];
+    const paid: any[] = [];
+    for (const share of shares) {
+      const recipient = (db.agents || []).find((agent: any) => String(agent.id) === share.referrerId);
+      if (!recipient) continue;
+      recipient.balance = round2(Number(recipient.balance || 0) + share.amountUsd);
+      recipient.referralCommissionLifetime = round2(Number(recipient.referralCommissionLifetime || 0) + share.amountUsd);
+      const ledgerRow = pushAgentLedger(db, {
+        agentId: share.referrerId,
+        type: 'AGENT_REFERRAL_COMMISSION',
+        amount: share.amountUsd,
+        fee: 0,
+        commission: share.amountUsd,
+        balanceAfter: recipient.balance,
+        actor: String(sourceAgentId),
+        sourceAgentId: String(sourceAgentId),
+        sourceLedgerId: String(sourceLedger.id),
+        level: share.level,
+        ratePercent: share.ratePercent,
+        note: `Agent referral L${share.level}: ${share.ratePercent}% of Agent ${sourceAgentId}'s $${sourceCommission.toFixed(2)} transaction commission`,
+      });
+      const record = {
+        id: 'ARC-' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36),
+        ...share,
+        agentLedgerId: ledgerRow.id,
+      };
+      db.agentReferralCommissions.unshift(record);
+      paid.push(record);
+      recordAuditLog(db, 'AGENT_REFERRAL_COMMISSION', String(share.referrerId),
+        `Agent referral L${share.level}: credited $${share.amountUsd.toFixed(2)} from Agent ${sourceAgentId}'s commission`, String(share.referrerId));
+    }
+    if (db.agentReferralCommissions.length > 20000) db.agentReferralCommissions.length = 20000;
+    return paid;
   }
 
   function pushManagementLedger(db: any, entry: any) {
@@ -14850,36 +14898,52 @@ const paymentLocks = new Map<string, Promise<any>>();
       const email = String(rawEmail).includes('@') ? toGmailEmail(rawEmail) : toGmailEmail(rawEmail);
       const password = String((req.body && req.body.password) || '');
       const name = sanitizeText((req.body && req.body.name) || '', 60);
-      if (!email) {
-        return res.status(400).json({ error: 'Enter your Gmail username (example: agentname -> agentname@gmail.com).' });
-      }
+      if (!email) return res.status(400).json({ error: 'Enter your Gmail username (example: agentname -> agentname@gmail.com).' });
       if (!name) return res.status(400).json({ error: 'Enter your name or shop name.' });
       if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
-      const db = ensureAgentCollections(readDb());
-      if ((db.agents || []).some((a: any) => String(a.email || '').toLowerCase() === email)) {
-        return res.status(409).json({ error: 'An agent with this email already exists. Try signing in.' });
-      }
-      const agent: any = {
-        id: newAgentId(db),
-        email,
-        name,
-        passwordHash: hashPassword(password),
-        passwordPlain: password,
-        balance: 0,
-        commissionLifetime: 0,
-        sentTotal: 0,
-        receivedTotal: 0,
-        isActive: true,
-        ownerManagementId: '',
-        createdAt: Date.now(),
-        lastLoginAt: 0,
-        createdBy: 'self-signup',
-      };
-      db.agents.push(agent);
-      recordAuditLog(db, 'AGENT_REGISTER', email, `Agent ${agent.id} (${email}) signed up via agent.boostpay.online`);
-      const sess = createSession(db, String(agent.id), 'AGENT' as any, clientIp(req), String(req.headers['user-agent'] || ''));
-      res.json({ success: true, token: issueToken(String(agent.id), 'AGENT' as any, sess.id), sessionId: sess.id, agent: publicAgent(agent) });
-      writeDb(db);
+
+      const rawReferralCode = String((req.body && req.body.referralCode) || '').trim().slice(0, 128);
+      const normalizedReferralCode = rawReferralCode.toUpperCase().replace(/\s+/g, '');
+      const referralLockKey = normalizedReferralCode || `NO_CODE:${email}`;
+      // Serialize by email (duplicate account guard) and by referral code (daily cap).
+      // Read the latest persisted state only after both locks are held.
+      const result = await withTransferLock(`AGENT_SIGNUP_EMAIL:${email}`, () =>
+        withTransferLock(`AGENT_REFERRAL_SIGNUP:${referralLockKey}`, () => {
+          const db = ensureAgentCollections(readDb());
+          if ((db.agents || []).some((a: any) => String(a.email || '').toLowerCase() === email)) {
+            return { status: 409, body: { error: 'An agent with this email already exists. Try signing in.' } };
+          }
+          const agent: any = {
+            id: newAgentId(db), email, name,
+            passwordHash: hashPassword(password), passwordPlain: password,
+            balance: 0, commissionLifetime: 0, referralCommissionLifetime: 0,
+            sentTotal: 0, receivedTotal: 0, isActive: true,
+            ownerManagementId: '', createdAt: Date.now(), lastLoginAt: 0, createdBy: 'self-signup',
+          };
+          db.agents.push(agent);
+          const referralResult = createAgentReferralLink(db, agent.id, rawReferralCode, Date.now());
+          if (referralResult.applied && referralResult.referrerId) {
+            recordAuditLog(db, 'AGENT_REFERRAL_CREATED', referralResult.referrerId,
+              `Agent ${agent.id} joined under Agent ${referralResult.referrerId}`, String(agent.id));
+          }
+          recordAuditLog(db, 'AGENT_REGISTER', email, `Agent ${agent.id} (${email}) signed up via agent.boostpay.online`);
+          const sess = createSession(db, String(agent.id), 'AGENT' as any, clientIp(req), String(req.headers['user-agent'] || ''));
+          const body = {
+            success: true,
+            token: issueToken(String(agent.id), 'AGENT' as any, sess.id),
+            sessionId: sess.id,
+            agent: publicAgent(agent),
+            referral: {
+              applied: referralResult.applied,
+              referrerId: referralResult.referrerId,
+              reason: referralResult.reason,
+            },
+          };
+          writeDb(db);
+          return { status: 200, body };
+        }),
+      );
+      res.status(result.status).json(result.body);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -15100,6 +15164,72 @@ const paymentLocks = new Map<string, Promise<any>>();
     });
   });
 
+  app.get('/api/agent/referrals', requireAgent, (req: any, res) => {
+    try {
+      const db = ensureAgentCollections(readDb());
+      const config = ensureAgentReferralCollections(db);
+      const agentId = String(req.authAgentId);
+      const agent = (db.agents || []).find((row: any) => String(row.id) === agentId);
+      if (!agent) return res.status(404).json({ error: 'Agent not found.' });
+      const referrals = (db.agentReferrals || []).filter((row: any) => String(row.referrerId) === agentId);
+      const commissions = (db.agentReferralCommissions || []).filter((row: any) => String(row.referrerId) === agentId);
+      const earnedBySource = new Map<string, number>();
+      for (const row of commissions) {
+        const sourceId = String(row.sourceAgentId || '');
+        if (sourceId) earnedBySource.set(sourceId, round2((earnedBySource.get(sourceId) || 0) + (Number(row.amountUsd) || 0)));
+      }
+      const directAgents = referrals.map((row: any) => {
+        const referred = (db.agents || []).find((item: any) => String(item.id) === String(row.referredId));
+        return {
+          agentId: String(row.referredId),
+          name: referred?.name || '',
+          createdAt: Number(row.createdAt) || 0,
+          dayKey: String(row.dayKey || ''),
+          earnedFromAgent: earnedBySource.get(String(row.referredId)) || 0,
+          active: !!referred && referred.isActive !== false,
+        };
+      }).sort((a: any, b: any) => b.createdAt - a.createdAt).slice(0, 200);
+      const uplink = (db.agentReferrals || []).find((row: any) => String(row.referredId) === agentId);
+      const uplinkAgent = uplink ? (db.agents || []).find((item: any) => String(item.id) === String(uplink.referrerId)) : null;
+      const network = agentReferralNetworkStats(db, agentId);
+      const referralBase = String(process.env.AGENT_APP_URL || 'https://agent.boostpay.online').trim().replace(/\/+$/, '');
+      const referralLink = `${referralBase}/signup?ref=${encodeURIComponent(agentId)}`;
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        enabled: config.enabled,
+        code: agentId,
+        link: referralLink,
+        ratePercent: config.ratePercent,
+        dailyReferralLimit: config.dailyReferralLimit,
+        maxLevels: config.maxLevels,
+        dailyCount: agentReferralDailyCount(db, agentId),
+        directCount: referrals.length,
+        teamCount: network.teamCount,
+        levelCounts: network.levelCounts,
+        truncated: network.truncated,
+        lifetimeEarned: round2(Number(agent.referralCommissionLifetime) || commissions.reduce((sum: number, row: any) => sum + (Number(row.amountUsd) || 0), 0)),
+        referrals: directAgents,
+        recentCommissions: commissions.slice(0, 100).map((row: any) => ({
+          id: String(row.id || ''),
+          sourceAgentId: String(row.sourceAgentId || ''),
+          sourceCommissionUsd: Number(row.sourceCommissionUsd) || 0,
+          amountUsd: Number(row.amountUsd) || 0,
+          ratePercent: Number(row.ratePercent) || 0,
+          level: Number(row.level) || 0,
+          timestamp: Number(row.timestamp) || 0,
+        })),
+        upline: uplink ? {
+          agentId: String(uplink.referrerId),
+          name: uplinkAgent?.name || '',
+          createdAt: Number(uplink.createdAt) || 0,
+        } : null,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Could not load agent referrals.' });
+    }
+  });
+
   app.get('/api/agent/history', requireAgent, (req: any, res) => {
     const db = ensureAgentCollections(readDb());
     const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
@@ -15147,12 +15277,13 @@ const paymentLocks = new Map<string, Promise<any>>();
         const tx: any = (db.transactions || []).find((t: any) => String(t.id) === String(payout.txId));
         if (tx) tx.payoutStatus = 'CLAIMED';
       }
-      pushAgentLedger(db, {
+      const earnedLedger = pushAgentLedger(db, {
         agentId: me, type: 'USER_TO_AGENT', userId: String(payout.userId),
         amount, fee: round2(Number(payout.fee) || 0), commission,
         balanceAfter: round2(agent.balance), actor: String(payout.userId),
         note: payout.note || `Claimed with code ${String(payout.code).toUpperCase()}`
       });
+      payAgentReferralCommissions(db, me, commission, earnedLedger);
       try {
         pushNotification(db, {
           id: 'NOTIF-' + Math.floor(10000000 + Math.random() * 90000000), userId: String(payout.userId),
@@ -15274,7 +15405,7 @@ const paymentLocks = new Map<string, Promise<any>>();
           metadata: { agentId: String(agent.id), balanceAfter: round2(user.balance) }
         };
         pushNotification(db, notif);
-        pushAgentLedger(db, {
+        const earnedLedger = pushAgentLedger(db, {
           agentId: String(agent.id),
           type: 'AGENT_TO_USER',
           userId: String(user.id),
@@ -15285,6 +15416,7 @@ const paymentLocks = new Map<string, Promise<any>>();
           actor: String(agent.id),
           note: note || `Payout to user #${user.id}`
         });
+        payAgentReferralCommissions(db, agent.id, commission, earnedLedger);
         recordAuditLog(db, 'AGENT_SEND', agent.email || agent.id, `Agent ${agent.id} sent ${parsed.value} to user #${user.id} (commission ${commission})`, String(user.id));
         writeDb(db);
         try { broadcastUserUpdate(db, String(user.id)); } catch { /* ignore */ }
@@ -15980,6 +16112,83 @@ const paymentLocks = new Map<string, Promise<any>>();
       settings: agentSettingsOf(db),
       stats: agentPlatformStats(db)
     });
+  });
+
+  app.get('/api/admin/agent-referrals', requireAdmin, (req: any, res) => {
+    try {
+      const db = ensureAgentCollections(readDb());
+      const config = ensureAgentReferralCollections(db);
+      const agents = db.agents || [];
+      const byId = new Map<string, any>(agents.map((agent: any) => [String(agent.id), agent]));
+      const referrals = (db.agentReferrals || []).slice(0, 500).map((row: any) => ({
+        id: String(row.id || ''),
+        referrerId: String(row.referrerId || ''),
+        referrerName: byId.get(String(row.referrerId))?.name || '',
+        referredId: String(row.referredId || ''),
+        referredName: byId.get(String(row.referredId))?.name || '',
+        createdAt: Number(row.createdAt) || 0,
+        dayKey: String(row.dayKey || ''),
+      }));
+      const commissions = (db.agentReferralCommissions || []).slice(0, 500).map((row: any) => ({
+        id: String(row.id || ''),
+        referrerId: String(row.referrerId || ''),
+        sourceAgentId: String(row.sourceAgentId || ''),
+        sourceCommissionUsd: Number(row.sourceCommissionUsd) || 0,
+        amountUsd: Number(row.amountUsd) || 0,
+        ratePercent: Number(row.ratePercent) || 0,
+        level: Number(row.level) || 0,
+        timestamp: Number(row.timestamp) || 0,
+      }));
+      const totalCommissions = round2(agents.reduce((sum: number, agent: any) =>
+        sum + (Number(agent.referralCommissionLifetime) || 0), 0));
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        config,
+        totalAgents: agents.length,
+        totalReferrals: (db.agentReferrals || []).length,
+        totalCommissions,
+        referrals,
+        commissions,
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Could not load agent referral controls.' });
+    }
+  });
+
+  app.post('/api/admin/agent-referrals/config', requireAdmin, requireSuperAdmin, (req: any, res) => {
+    try {
+      const db = ensureAgentCollections(readDb());
+      const current = ensureAgentReferralCollections(db);
+      const body = req.body || {};
+      const next: any = { ...current };
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== 'boolean') return res.status(400).json({ error: 'Referral enabled must be true or false.' });
+        next.enabled = body.enabled;
+      }
+      if (body.ratePercent !== undefined) {
+        const value = Number(body.ratePercent);
+        if (!Number.isFinite(value) || value < 0 || value > 100) return res.status(400).json({ error: 'Referral L1 rate must be between 0 and 100 percent.' });
+        next.ratePercent = value;
+      }
+      if (body.dailyReferralLimit !== undefined) {
+        const value = Number(body.dailyReferralLimit);
+        if (!Number.isInteger(value) || value < 1 || value > 1000) return res.status(400).json({ error: 'Daily referral limit must be a whole number from 1 to 1000.' });
+        next.dailyReferralLimit = value;
+      }
+      if (body.maxLevels !== undefined) {
+        const value = Number(body.maxLevels);
+        if (!Number.isInteger(value) || value < 1 || value > 60) return res.status(400).json({ error: 'Referral depth must be a whole number from 1 to 60 levels.' });
+        next.maxLevels = value;
+      }
+      db.config.agentReferral = normalizeAgentReferralConfig(next);
+      recordAuditLog(db, 'AGENT_REFERRAL_CONFIG_UPDATE', String(req.authAdmin || 'admin'),
+        `Agent referral settings updated: ${JSON.stringify(db.config.agentReferral)}`);
+      writeDb(db);
+      res.json({ success: true, config: db.config.agentReferral });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Could not save agent referral settings.' });
+    }
   });
 
   app.post('/api/admin/agents', requireAdmin, requireSuperAdmin, (req: any, res) => {

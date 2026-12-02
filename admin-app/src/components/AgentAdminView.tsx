@@ -19,6 +19,12 @@ type Stats = {
   feesCollected: number; commissionsPaid: number; platformNet: number; volumeIn: number;
   volumeOut: number; totalAgentBalance: number; agents: number; management: number;
 };
+type AgentReferralConfig = { enabled: boolean; ratePercent: number; dailyReferralLimit: number; maxLevels: number };
+type AgentReferralAdminData = {
+  config: AgentReferralConfig; totalAgents: number; totalReferrals: number; totalCommissions: number;
+  referrals: Array<{ id: string; referrerId: string; referrerName: string; referredId: string; referredName: string; createdAt: number; dayKey: string }>;
+  commissions: Array<{ id: string; referrerId: string; sourceAgentId: string; sourceCommissionUsd: number; amountUsd: number; ratePercent: number; level: number; timestamp: number }>;
+};
 
 const money = (n: number) => (Number.isFinite(Number(n)) ? Number(n) : 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const inputCls = 'w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2.5 text-xs text-white placeholder-zinc-600 outline-none focus:border-amber-500/60';
@@ -42,9 +48,13 @@ export const AgentAdminView: FC = () => {
     commissionPercentOnSend: 1, minUserSend: 1, maxUserSend: 100000, allowAgentBoost: false
   });
   const [stats, setStats] = useState<Stats | null>(null);
+  const [agentReferralData, setAgentReferralData] = useState<AgentReferralAdminData | null>(null);
+  const [agentReferralConfig, setAgentReferralConfig] = useState<AgentReferralConfig>({ enabled: true, ratePercent: 10, dailyReferralLimit: 20, maxLevels: 60 });
+  const [loadingReferrals, setLoadingReferrals] = useState(false);
+  const [savingReferrals, setSavingReferrals] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [tab, setTab] = useState<'AGENTS' | 'MANAGEMENT' | 'SETTINGS'>('AGENTS');
+  const [tab, setTab] = useState<'AGENTS' | 'MANAGEMENT' | 'SETTINGS' | 'REFERRALS'>('AGENTS');
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [showPw, setShowPw] = useState<Record<string, boolean>>({});
   const [adjusting, setAdjusting] = useState<{ id: string; amount: string; note: string } | null>(null);
@@ -101,6 +111,22 @@ export const AgentAdminView: FC = () => {
   }, [notify]);
 
   useEffect(() => { void load(); }, [load]);
+
+  const loadAgentReferrals = useCallback(async () => {
+    setLoadingReferrals(true);
+    try {
+      const res = await fetch('/api/admin/agent-referrals', { headers: BoostPayStore.adminAuthHeaders() });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || 'Failed to load agent referral history.');
+      setAgentReferralData(json);
+      if (json.config) setAgentReferralConfig(json.config);
+    } catch (err: any) { notify('err', err?.message || 'Could not load agent referrals.'); }
+    finally { setLoadingReferrals(false); }
+  }, [notify]);
+
+  useEffect(() => {
+    if (tab === 'REFERRALS') void loadAgentReferrals();
+  }, [tab, loadAgentReferrals]);
 
   const createAgent = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -214,6 +240,21 @@ export const AgentAdminView: FC = () => {
     finally { setBusy(false); }
   };
 
+  const saveAgentReferralConfig = async () => {
+    setSavingReferrals(true);
+    try {
+      const res = await fetch('/api/admin/agent-referrals/config', {
+        method: 'POST', headers: BoostPayStore.adminAuthHeaders(), body: JSON.stringify(agentReferralConfig)
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json?.error || 'Could not save referral settings.');
+      setAgentReferralConfig(json.config);
+      notify('ok', 'Agent referral settings saved');
+      void loadAgentReferrals();
+    } catch (err: any) { notify('err', err?.message || 'Could not save referral settings.'); }
+    finally { setSavingReferrals(false); }
+  };
+
   const net = useMemo(() => stats?.platformNet ?? 0, [stats]);
 
   return (
@@ -253,7 +294,8 @@ export const AgentAdminView: FC = () => {
         {([
           { id: 'AGENTS', label: 'Agents', icon: Users },
           { id: 'MANAGEMENT', label: 'Management', icon: UserCog },
-          { id: 'SETTINGS', label: 'Rates & Config', icon: Settings2 }
+          { id: 'SETTINGS', label: 'Rates & Config', icon: Settings2 },
+          { id: 'REFERRALS', label: 'Referrals', icon: CircleDollarSign }
         ] as const).map((t) => {
           const Icon = t.icon;
           const active = tab === t.id;
@@ -470,6 +512,78 @@ export const AgentAdminView: FC = () => {
             </Card>
           ))}
         </>
+      )}
+
+      {tab === 'REFERRALS' && (
+        <div className="space-y-3">
+          <Card>
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-amber-400"><CircleDollarSign className="h-3.5 w-3.5" /> Agent-to-agent referrals</div>
+                <div className="mt-1 text-sm font-black text-white">Referral controls &amp; history</div>
+                <p className="mt-1 max-w-2xl text-[10px] leading-relaxed text-zinc-500">Commission is calculated from a referred agent’s actual operational commission income, not transaction volume. Referral payouts are excluded from the commission base.</p>
+              </div>
+              <button onClick={() => void loadAgentReferrals()} className="rounded-xl border border-zinc-800 bg-zinc-950 p-2 text-zinc-400" title="Refresh referral data"><RefreshCw className={`h-3.5 w-3.5 ${loadingReferrals ? 'animate-spin' : ''}`} /></button>
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <StatBox label="Agents" value={String(agentReferralData?.totalAgents ?? agents.length)} />
+              <StatBox label="Direct referrals" value={String(agentReferralData?.totalReferrals ?? 0)} />
+              <StatBox label="Referral payouts" value={`$${money(agentReferralData?.totalCommissions || 0)}`} tone="text-emerald-300" />
+              <StatBox label="L1 base rate" value={`${agentReferralConfig.ratePercent}%`} tone="text-amber-300" />
+            </div>
+            <div className="mt-4 border-t border-zinc-800 pt-3">
+              <div className="mb-2 flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-zinc-400"><Settings2 className="h-3 w-3" /> Referral settings</div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <label className="block">
+                  <span className="mb-1 block text-[9px] font-bold uppercase tracking-wider text-zinc-500">Level 1 rate (%)</span>
+                  <input className={inputCls} type="number" min="0" max="100" step="0.01" value={agentReferralConfig.ratePercent} onChange={(e) => setAgentReferralConfig({ ...agentReferralConfig, ratePercent: Number(e.target.value) })} />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-[9px] font-bold uppercase tracking-wider text-zinc-500">Maximum direct referrals per day</span>
+                  <input className={inputCls} type="number" min="1" max="1000" step="1" value={agentReferralConfig.dailyReferralLimit} onChange={(e) => setAgentReferralConfig({ ...agentReferralConfig, dailyReferralLimit: Number(e.target.value) })} />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-[9px] font-bold uppercase tracking-wider text-zinc-500">Maximum commission levels</span>
+                  <input className={inputCls} type="number" min="1" max="60" step="1" value={agentReferralConfig.maxLevels} onChange={(e) => setAgentReferralConfig({ ...agentReferralConfig, maxLevels: Number(e.target.value) })} />
+                </label>
+              </div>
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <button onClick={() => setAgentReferralConfig({ ...agentReferralConfig, enabled: !agentReferralConfig.enabled })} className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-[11px] font-bold ${agentReferralConfig.enabled ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300' : 'border-zinc-800 bg-zinc-950 text-zinc-400'}`}>
+                  <ShieldCheck className="h-3.5 w-3.5" /> {agentReferralConfig.enabled ? 'Agent referrals ON' : 'Agent referrals OFF'}
+                </button>
+                <div className="text-[9px] text-zinc-600">Rates halve each level: {agentReferralConfig.ratePercent}% → {agentReferralConfig.ratePercent / 2}% → {agentReferralConfig.ratePercent / 4}%. Referral payouts are capped at the source operational commission.</div>
+                <button onClick={() => void saveAgentReferralConfig()} disabled={savingReferrals} className="ml-auto rounded-xl bg-amber-500 px-4 py-2 text-[11px] font-black text-zinc-950 disabled:opacity-60">{savingReferrals ? 'Saving…' : 'Save referral settings'}</button>
+              </div>
+              <div className="mt-2 text-[9px] text-zinc-600">Settings updates require super-admin permission. New referral links are agent-only; the existing user referral system is separate.</div>
+            </div>
+          </Card>
+
+          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+            <Card>
+              <div className="mb-2 flex items-center justify-between"><div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Agent referral history</div><span className="text-[9px] text-zinc-600">Latest {agentReferralData?.referrals.length || 0}</span></div>
+              {loadingReferrals && !agentReferralData ? <div className="py-6 text-center text-[10px] text-zinc-600">Loading…</div> : agentReferralData?.referrals.length ? (
+                <div className="max-h-[420px] divide-y divide-zinc-800/70 overflow-y-auto">{agentReferralData.referrals.map((row) => (
+                  <div key={row.id} className="flex items-center justify-between gap-3 py-2.5">
+                    <div className="min-w-0"><div className="truncate text-[10px] font-semibold text-white">{row.referredName || row.referredId} <span className="font-mono text-zinc-500">({row.referredId})</span></div><div className="truncate text-[9px] text-zinc-500">Referred by {row.referrerName || row.referrerId} · {row.referrerId}</div></div>
+                    <div className="shrink-0 text-right text-[9px] text-zinc-500">{row.createdAt ? new Date(row.createdAt).toLocaleString() : '—'}</div>
+                  </div>
+                ))}</div>
+              ) : <div className="py-6 text-center text-[10px] text-zinc-600">No agent referrals recorded.</div>}
+            </Card>
+
+            <Card>
+              <div className="mb-2 flex items-center justify-between"><div className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">Referral commission history</div><span className="text-[9px] text-zinc-600">Latest {agentReferralData?.commissions.length || 0}</span></div>
+              {loadingReferrals && !agentReferralData ? <div className="py-6 text-center text-[10px] text-zinc-600">Loading…</div> : agentReferralData?.commissions.length ? (
+                <div className="max-h-[420px] divide-y divide-zinc-800/70 overflow-y-auto">{agentReferralData.commissions.map((row) => (
+                  <div key={row.id} className="flex items-center justify-between gap-3 py-2.5">
+                    <div className="min-w-0"><div className="truncate text-[10px] font-semibold text-white">{row.referrerId} earned L{row.level} from Agent {row.sourceAgentId}</div><div className="text-[9px] text-zinc-500">{row.ratePercent}% of ${money(row.sourceCommissionUsd)} earned operational commission · {row.timestamp ? new Date(row.timestamp).toLocaleString() : '—'}</div></div>
+                    <div className="shrink-0 text-[10px] font-black text-emerald-300">+${money(row.amountUsd)}</div>
+                  </div>
+                ))}</div>
+              ) : <div className="py-6 text-center text-[10px] text-zinc-600">No agent referral commissions recorded.</div>}
+            </Card>
+          </div>
+        </div>
       )}
 
       {tab === 'SETTINGS' && (
