@@ -35,6 +35,11 @@ import {
   publicJob, queueStats, cleanMsisdn, cleanAmount, recordReceipt, cleanTrxId,
 } from './payout-queue';
 import { applyAdminWithdrawableAdjustment, boostWithdrawable } from './withdrawable-balance';
+import {
+  getNextSequentialUserId,
+  isValidUserIdRestoreToken,
+  resolveExistingUserForRecovery,
+} from './src/lib/user-id-integrity';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1745,15 +1750,6 @@ const LEGACY_USER_ID_MAP: Record<string, string> = {
   '849201': '1',
   '223344': '2'
 };
-
-function getNextSequentialUserId(users: any[]): string {
-  if (!users || !Array.isArray(users) || users.length === 0) return '1';
-  const numericIds = users
-    .map((u: any) => parseInt(u.id, 10))
-    .filter((n: number) => !isNaN(n) && n > 0 && n < 100000);
-  if (numericIds.length === 0) return '1';
-  return (Math.max(...numericIds) + 1).toString();
-}
 
 let lastKnownConfig: any = null;
 function readDb() {
@@ -4632,16 +4628,36 @@ async function startServer() {
         return res.status(400).json({ error: 'Only @gmail.com email addresses are allowed for signup (example: user@gmail.com).' });
       }
 
-      // Resolve existing account by ID OR recovery phrase (phrase-only restore must work too)
-      const lookupId = id ? (LEGACY_USER_ID_MAP[id] || id) : '';
-      const existing = db.users.find((u: any) =>
-        (lookupId && u.id === lookupId) || (cleanPhrase && u.phrase === cleanPhrase)
-      );
+      // Recovery phrases identify a specific account. An ID alone is not proof of ownership.
+      const requestedId = id === null || id === undefined ? '' : String(id).trim();
+      const hasLegacyId = !!requestedId && Object.prototype.hasOwnProperty.call(LEGACY_USER_ID_MAP, requestedId);
+      const lookupId = requestedId ? (hasLegacyId ? LEGACY_USER_ID_MAP[requestedId] : requestedId) : '';
+      const recoveryToken = getBearerToken(req);
+      let recoveryClaims: any = null;
+      if (recoveryToken) {
+        try { recoveryClaims = verifyToken(recoveryToken); } catch { recoveryClaims = null; }
+      }
+      const recoveryTokenOk = lookupId
+        ? isValidUserIdRestoreToken(requestedId, lookupId, recoveryClaims, LEGACY_USER_ID_MAP)
+        : false;
+      const recoveryResolution = resolveExistingUserForRecovery(db.users, lookupId, cleanPhrase);
+      if (recoveryResolution.status === 'ambiguous') {
+        return res.status(409).json({ error: 'This account reference matches multiple users. Use the recovery phrase or contact support.' });
+      }
+      const existing = (recoveryResolution.status === 'matched' ? recoveryResolution.user : null) as any;
+      const recoveredByPhrase = recoveryResolution.status === 'matched' && recoveryResolution.via === 'phrase';
+
+      if (existing && !recoveredByPhrase && !recoveryTokenOk) {
+        return res.status(401).json({ error: 'Account recovery requires a valid signed-in session or recovery phrase.' });
+      }
+      if (lookupId && recoveryResolution.status === 'missing' && !recoveryTokenOk) {
+        return res.status(401).json({ error: 'A missing account ID can only be restored with its valid signed-in session.' });
+      }
 
       // Email must not be taken by a DIFFERENT account
       if (cleanEmail) {
         const emailConflict = db.users.find((u: any) =>
-          u.email && u.email.toLowerCase() === cleanEmail && (!existing || u.id !== existing.id)
+          u.email && u.email.toLowerCase() === cleanEmail && u !== existing
         );
         if (emailConflict) {
           return res.status(400).json({ error: 'An account with this email address already exists. Please sign in.' });
@@ -4664,17 +4680,13 @@ async function startServer() {
         return res.json({ success: true, user: publicUser(existing), restored: true, token: issueToken(existing.id, 'USER', sess.id), sessionId: sess.id });
       }
 
-      // Recreating a user that vanished from the server (e.g. container redeploy):
-      // honor the exact provided ID so local sessions/self-heal keep working.
-      // SECURITY: client-supplied balances are only trusted when the request also
-      // carries a valid pre-wipe session token for this exact account. Without the
-      // token the account restarts at zero — this blocks free-money minting via
-      // fake "restore" requests while keeping legitimate self-heal working.
-      if (lookupId && !db.users.some((u: any) => u.id === lookupId)) {
-        // SECURITY FIX: never trust client-supplied balance/profit even with valid token — always restore at 0 (prevents token-leak minting up to 1e12)
-        const restoreTok = getBearerToken(req);
-        const restoreClaims = restoreTok ? verifyToken(restoreTok) : null;
-        const tokenOk = !!(restoreClaims && String(restoreClaims.sub) === String(lookupId) && restoreClaims.role === 'USER');
+      // A vanished account can retain its old ID only when a verified signed-in session
+      // proves ownership of that exact ID. Public/client-supplied IDs are never accepted.
+      if (lookupId && recoveryResolution.status === 'missing') {
+        if (!recoveryTokenOk || (db.users || []).some((u: any) => String(u.id) === String(lookupId))) {
+          return res.status(401).json({ error: 'This account ID cannot be restored without verified ownership.' });
+        }
+        // Never trust client-supplied balance/profit during recovery; a restored record starts at zero.
         const restoreBal = 0;
         const restoreProfit = 0;
         const restoredUser = {
@@ -4686,7 +4698,7 @@ async function startServer() {
           password: password ? hashPassword(String(password).trim()) : '',
           passwordPlain: password ? String(password).trim() : '',
           createdAt: createdAt || Date.now(),
-          boostState: (tokenOk && boostState) || {
+          boostState: (recoveryTokenOk && boostState) || {
             isActive: false,
             isPaused: false,
             startedAt: 0,
@@ -4730,6 +4742,9 @@ async function startServer() {
       if (incomingCode && !referrerForNew) referralNote = `Refer code ${incomingCode} was not found — signed up without a referrer.`;
 
       const userId = getNextSequentialUserId(db.users);
+      if ((db.users || []).some((u: any) => String(u.id) === userId)) {
+        return res.status(503).json({ error: 'Could not allocate a unique user ID. Please retry.' });
+      }
 
       const initialDuration = calculateDynamicDuration(0, db.users, db.config);
       const newUser = {

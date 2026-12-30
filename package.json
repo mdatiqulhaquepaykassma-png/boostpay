@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:agent-referrals": "node --import tsx --test tools/agent-referrals.test.mjs"
+    "test:agent-referrals": "node --import tsx --test tools/agent-referrals.test.mjs",
+    "test:user-id-integrity": "node --import tsx --test tools/user-id-integrity.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

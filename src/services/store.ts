@@ -2,6 +2,7 @@ import { User, Transaction, Conversation, Message, SystemConfig, InboxNotificati
 import { copyToClipboard as clipboardHelper } from '../utils/clipboard';
 import { formatGlobalMoney } from '../lib/currency';
 import { formatTransferAmount, getTransferIntent } from '../utils/transferIntent';
+import { getNextSequentialUserId as allocateSequentialUserId } from '../lib/user-id-integrity';
 
 const STORAGE_USERS = 'boostpay_users_v4';
 const STORAGE_LEGACY_USERS = 'boostpay_users';
@@ -67,12 +68,7 @@ export const LEGACY_USER_MAP: Record<string, string> = {
 
 export function getNextSequentialUserId(existingUsers?: User[]): string {
   const users = existingUsers || BoostPayStore.getUsers();
-  if (!users || !Array.isArray(users) || users.length === 0) return '1';
-  const numericIds = users
-    .map(u => parseInt(u.id, 10))
-    .filter(num => !isNaN(num) && num > 0 && num < 100000);
-  if (numericIds.length === 0) return '1';
-  return (Math.max(...numericIds) + 1).toString();
+  return allocateSequentialUserId(users);
 }
 
 export function generateNumericId(existingUsers?: User[]): string {
@@ -1928,9 +1924,14 @@ export class BoostPayStore {
       console.warn('Backend offline fallback for registration:', err);
     }
 
-    // Offline local fallback
-    const numericId = getNextSequentialUserId(localUsers);
-    const initialDuration = this.calculateDynamicDuration(0, localUsers);
+    // Offline local fallback. Re-read after the network wait so two overlapping
+    // same-tab registrations don't allocate from the same stale user-list snapshot.
+    const fallbackUsers = this.getUsers();
+    if (fallbackUsers.some(u => u.email && u.email.toLowerCase() === cleanEmail)) {
+      throw new Error('An account with this email address already exists. Please sign in.');
+    }
+    const numericId = getNextSequentialUserId(fallbackUsers);
+    const initialDuration = this.calculateDynamicDuration(0, fallbackUsers);
 
     const newUser: User = {
       id: numericId,
@@ -1951,8 +1952,8 @@ export class BoostPayStore {
       }
     };
 
-    localUsers.push(newUser);
-    this.saveUsers(localUsers);
+    fallbackUsers.push(newUser);
+    this.saveUsers(fallbackUsers);
     this.setCurrentUser(newUser);
     return newUser;
   }
