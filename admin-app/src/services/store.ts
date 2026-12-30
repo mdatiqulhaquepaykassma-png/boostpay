@@ -1,5 +1,5 @@
 import { User, Transaction, Conversation, Message, SystemConfig, InboxNotification, AuditLog, SessionDevice } from '../types';
-import { getNextSequentialUserId as allocateSequentialUserId } from '../../../src/lib/user-id-integrity';
+import { getNextSequentialUserId as allocateSequentialUserId } from '../lib/user-id-integrity';
 import { copyToClipboard as clipboardHelper } from '../utils/clipboard';
 
 const STORAGE_USERS = 'boostpay_users_v4';

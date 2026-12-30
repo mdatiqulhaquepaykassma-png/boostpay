@@ -5,6 +5,7 @@ import {
   isValidUserIdRestoreToken,
   resolveExistingUserForRecovery,
 } from '../src/lib/user-id-integrity.ts';
+import { getNextSequentialUserId as getAdminNextSequentialUserId } from '../admin-app/src/lib/user-id-integrity.ts';
 
 test('starts IDs at 1 and uses the next ID after the greatest numeric ID', () => {
   assert.equal(getNextSequentialUserId([]), '1');
@@ -16,6 +17,21 @@ test('continues past 100000 and existing higher outlier IDs', () => {
   assert.equal(getNextSequentialUserId([{ id: '99999' }, { id: '100000' }]), '100001');
   assert.equal(getNextSequentialUserId([{ id: '99999' }, { id: '100000' }, { id: '100000' }]), '100001');
   assert.equal(getNextSequentialUserId([{ id: '100000' }, { id: '999999' }]), '1000000');
+});
+
+test('standalone Admin allocator matches the shared allocator', () => {
+  const cases = [
+    [],
+    [{ id: '99999' }],
+    [{ id: '99999' }, { id: '100000' }],
+    [{ id: '100000' }, { id: '999999' }],
+    [{ id: '9007199254740991' }],
+    [{ id: 'invalid' }, { id: Number.MAX_SAFE_INTEGER + 1 }],
+  ];
+
+  for (const users of cases) {
+    assert.equal(getAdminNextSequentialUserId(users), getNextSequentialUserId(users));
+  }
 });
 
 test('ignores malformed, zero, negative, and unsafe number IDs', () => {
