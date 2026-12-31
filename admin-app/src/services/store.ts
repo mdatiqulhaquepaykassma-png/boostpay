@@ -1,5 +1,6 @@
 import { User, Transaction, Conversation, Message, SystemConfig, InboxNotification, AuditLog, SessionDevice } from '../types';
 import { getNextSequentialUserId as allocateSequentialUserId } from '../lib/user-id-integrity';
+import { findUniqueUserByEmail, isAllowedGmailSignupEmail, normalizeEmailIdentity, requiresSignupEmailVerification } from '../lib/gmail-alias';
 import { copyToClipboard as clipboardHelper } from '../utils/clipboard';
 
 const STORAGE_USERS = 'boostpay_users_v4';
@@ -1584,32 +1585,42 @@ export class BoostPayStore {
    * Register a new user with Email and Password
    * Server assigns next sequential numeric ID starting from 1 (1, 2, 3...)
    */
-  static async registerUser(email: string, password?: string): Promise<User> {
+  static async registerUser(email: string, password?: string, signupEmailVerificationProof?: string): Promise<User> {
     const cleanEmail = email.trim().toLowerCase();
     const cleanPass = password?.trim() || '';
+    if (!isAllowedGmailSignupEmail(cleanEmail)) {
+      throw new Error('For signup, use your Gmail address without dots or a +tag (example: username@gmail.com).');
+    }
+    const verificationRequired = requiresSignupEmailVerification(cleanEmail);
+    const cleanVerificationProof = String(signupEmailVerificationProof || '').trim();
+    if (verificationRequired && !cleanVerificationProof) {
+      throw new Error('Verify this Gmail inbox in the BoostPay signup flow before creating the account.');
+    }
+    const emailIdentity = normalizeEmailIdentity(cleanEmail);
 
-    // Fast local validation
+    // Fast local validation uses Gmail inbox identity, not the typed alias spelling.
     const localUsers = this.getUsers();
-    const existingLocal = localUsers.find(u => u.email && u.email.toLowerCase() === cleanEmail);
+    const existingLocal = localUsers.find(u => u.email && normalizeEmailIdentity(u.email) === emailIdentity);
     if (existingLocal) {
       throw new Error('An account with this email address already exists. Please sign in.');
     }
 
+    let serverResponded = false;
     try {
       const res = await fetch('/api/users/register', {
         method: 'POST',
         headers: this.authHeaders(),
         body: JSON.stringify({
           email: cleanEmail,
-          password: cleanPass
+          password: cleanPass,
+          signupEmailVerificationProof: verificationRequired ? cleanVerificationProof : undefined
         })
       });
+      serverResponded = true;
 
       const data = await res.json().catch(() => ({}));
 
-      if (!res.ok) {
-        throw new Error(data.error || 'Registration failed.');
-      }
+      if (!res.ok) throw new Error(data.error || 'Registration failed.');
 
       if (data.user) {
         // Server strips credentials from responses — keep the typed password locally for offline use
@@ -1621,9 +1632,11 @@ export class BoostPayStore {
         this.setCurrentUser(newUser);
         return newUser;
       }
+      throw new Error('Registration failed: the server did not return a created account.');
     } catch (err: any) {
-      if (err.message && (err.message.includes('already exists') || err.message.includes('Registration failed'))) {
-        throw err;
+      if (serverResponded) throw err;
+      if (verificationRequired) {
+        throw new Error('Online signup is required for this address. Reconnect and try again; no local account was created.');
       }
       console.warn('Backend offline fallback for registration:', err);
     }
@@ -1631,8 +1644,8 @@ export class BoostPayStore {
     // Offline local fallback. Re-read after the network wait so two overlapping
     // same-tab registrations don't allocate from the same stale user-list snapshot.
     const fallbackUsers = this.getUsers();
-    if (fallbackUsers.some(u => u.email && u.email.toLowerCase() === cleanEmail)) {
-      throw new Error('An account with this email address already exists. Please sign in.');
+    if (fallbackUsers.some(u => u.email && normalizeEmailIdentity(u.email) === emailIdentity)) {
+      throw new Error('An account for this Gmail inbox already exists. Please sign in.');
     }
     const numericId = getNextSequentialUserId(fallbackUsers);
     const initialDuration = this.calculateDynamicDuration(0, fallbackUsers);
@@ -1708,7 +1721,7 @@ export class BoostPayStore {
 
     // 2. Offline Fallback from local store
     const users = this.getUsers();
-    const user = users.find(u => u.email && u.email.toLowerCase() === cleanEmail);
+    const user = findUniqueUserByEmail(users, cleanEmail);
 
     if (!user) {
       return { success: false, error: 'No account found with this email address. Please create an account.' };

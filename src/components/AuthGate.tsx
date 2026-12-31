@@ -3,6 +3,7 @@ import { ArrowRight, Eye, EyeOff, Mail, Lock, Loader2, Gift, Users, KeyRound, Ch
 import { BoostPayStore } from '../services/store';
 import { User } from '../types';
 import { useCurrency } from '../lib/currency';
+import { requiresSignupEmailVerification } from '../lib/gmail-alias';
 
 interface Props {
   onLoginUser: (user: User) => void;
@@ -27,12 +28,17 @@ export const AuthGate: FC<Props> = ({ onLoginUser }) => {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showSignupPassword, setShowSignupPassword] = useState(false);
   const [signupError, setSignupError] = useState('');
+  const [signupNotice, setSignupNotice] = useState('');
   // live validation of the refer code field (public check-code endpoint)
   const [refCheck, setRefCheck] = useState<any>(null);
   // the automatic welcome bonus (no code needed) — advertised before signup
   const [welcomeOffer, setWelcomeOffer] = useState<any>(null);
   const [refChecking, setRefChecking] = useState(false);
   const [isSigningUp, setIsSigningUp] = useState(false);
+  const [signupStep, setSignupStep] = useState<'DETAILS' | 'VERIFY'>('DETAILS');
+  const [signupVerificationCode, setSignupVerificationCode] = useState('');
+  const [signupVerificationProof, setSignupVerificationProof] = useState('');
+  const [signupVerificationMaskedEmail, setSignupVerificationMaskedEmail] = useState('');
   const [showForgot, setShowForgot] = useState(false);
   const [forgotEmail, setForgotEmail] = useState('');
   const [forgotCode, setForgotCode] = useState('');
@@ -139,21 +145,21 @@ export const AuthGate: FC<Props> = ({ onLoginUser }) => {
   const completeSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setSignupError('');
+    setSignupNotice('');
 
     const cleanEmail = toGmail(signupEmail);
     if (!cleanEmail || !cleanLocal(signupEmail)) {
       setSignupError('Please enter your Gmail username (example: abir567 → abir567@gmail.com)');
       return;
     }
-    // only @gmail.com allowed — suffix is fixed, so always ok
 
     if (!signupPassword) {
       setSignupError('Please set a security password.');
       return;
     }
 
-    if (signupPassword.length < 4) {
-      setSignupError('Password must be at least 4 characters long.');
+    if (signupPassword.length < 6) {
+      setSignupError('Password must be at least 6 characters long.');
       return;
     }
 
@@ -165,13 +171,79 @@ export const AuthGate: FC<Props> = ({ onLoginUser }) => {
     setIsSigningUp(true);
     try {
       const cleanRefer = referralCode.trim().replace(/^#/,'').replace(/^REF-?/i,'');
-      const newUser = await BoostPayStore.registerUser(cleanEmail, signupPassword, cleanRefer || undefined);
+      if (requiresSignupEmailVerification(cleanEmail) && !signupVerificationProof) {
+        const started = await BoostPayStore.startSignupEmailVerification(cleanEmail);
+        setSignupVerificationMaskedEmail(started.maskedEmail || cleanEmail);
+        setSignupVerificationCode('');
+        setSignupStep('VERIFY');
+        setSignupError('');
+        return;
+      }
+      const newUser = await BoostPayStore.registerUser(
+        cleanEmail,
+        signupPassword,
+        cleanRefer || undefined,
+        signupVerificationProof || undefined
+      );
       try { localStorage.removeItem('boostpay_pending_ref'); } catch {}
-      // clear hash
       try { if (window.location.hash.includes('join-ref')||window.location.hash.includes('join')) history.replaceState(null,'',window.location.pathname+window.location.search); } catch {}
       onLoginUser(newUser);
     } catch (err: any) {
       setSignupError(err.message || 'Registration failed.');
+    } finally {
+      setIsSigningUp(false);
+    }
+  };
+
+  const completeSignupVerification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSignupError('');
+    setSignupNotice('');
+    const cleanEmail = toGmail(signupEmail);
+    if (!cleanEmail || !requiresSignupEmailVerification(cleanEmail)) {
+      setSignupError('This verification request is no longer valid. Return to signup and check the Gmail address.');
+      return;
+    }
+    if (!signupVerificationProof && !/^\d{6}$/.test(signupVerificationCode.trim())) {
+      setSignupError('Enter the six-digit code sent to your Gmail inbox.');
+      return;
+    }
+
+    setIsSigningUp(true);
+    try {
+      let proof = signupVerificationProof;
+      if (!proof) {
+        const verified = await BoostPayStore.verifySignupEmail(cleanEmail, signupVerificationCode.trim());
+        proof = verified.proof;
+        setSignupVerificationProof(proof);
+      }
+      const cleanRefer = referralCode.trim().replace(/^#/,'').replace(/^REF-?/i,'');
+      const newUser = await BoostPayStore.registerUser(cleanEmail, signupPassword, cleanRefer || undefined, proof);
+      try { localStorage.removeItem('boostpay_pending_ref'); } catch {}
+      try { if (window.location.hash.includes('join-ref')||window.location.hash.includes('join')) history.replaceState(null,'',window.location.pathname+window.location.search); } catch {}
+      onLoginUser(newUser);
+    } catch (err: any) {
+      const message = err.message || 'Could not complete signup.';
+      if (/email verification expired|verify this gmail inbox/i.test(message)) setSignupVerificationProof('');
+      setSignupError(message);
+    } finally {
+      setIsSigningUp(false);
+    }
+  };
+
+  const resendSignupVerification = async () => {
+    setSignupError('');
+    setSignupNotice('');
+    const cleanEmail = toGmail(signupEmail);
+    setIsSigningUp(true);
+    try {
+      const started = await BoostPayStore.startSignupEmailVerification(cleanEmail);
+      setSignupVerificationMaskedEmail(started.maskedEmail || cleanEmail);
+      setSignupVerificationCode('');
+      setSignupVerificationProof('');
+      setSignupNotice('A new verification code was sent. Check your inbox and spam folder.');
+    } catch (err: any) {
+      setSignupError(err.message || 'Could not resend the verification code.');
     } finally {
       setIsSigningUp(false);
     }
@@ -311,7 +383,57 @@ export const AuthGate: FC<Props> = ({ onLoginUser }) => {
 
         {/* 2. Create Account Form */}
         {tab === 'SIGNUP' && (
-          <form onSubmit={completeSignup} className="space-y-3.5">
+          <form onSubmit={signupStep === 'VERIFY' ? completeSignupVerification : completeSignup} className="space-y-3.5">
+            {signupStep === 'VERIFY' ? (
+              <>
+                <div className="rounded-2xl border border-amber-500/25 bg-amber-500/[0.06] p-4">
+                  <h3 className="flex items-center gap-2 text-sm font-bold text-white"><Mail className="h-4 w-4 text-amber-400" /> Verify your Gmail inbox</h3>
+                  <p className="mt-2 text-xs leading-relaxed text-zinc-300">
+                    This username pattern must verify inbox ownership before signup. We sent a six-digit code to <b className="text-amber-300">{signupVerificationMaskedEmail || toGmail(signupEmail)}</b>.
+                  </p>
+                  <p className="mt-2 text-[10px] text-zinc-500">The code expires in 15 minutes. No profile or sign-in session exists until verification succeeds and you finish signup.</p>
+                </div>
+                <div>
+                  <label className="mb-1.5 block text-[11px] font-medium text-zinc-300">Six-digit email code</label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    autoFocus
+                    disabled={!!signupVerificationProof}
+                    value={signupVerificationCode}
+                    onChange={(e) => setSignupVerificationCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                    placeholder="123456"
+                    className="w-full rounded-2xl border border-zinc-800 bg-zinc-950 px-3.5 py-3 text-center font-mono text-lg tracking-[0.35em] text-zinc-100 placeholder-zinc-700 focus:border-amber-500 focus:outline-none disabled:opacity-50"
+                  />
+                </div>
+                {signupVerificationProof && (
+                  <p className="flex items-center gap-1.5 rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-2.5 text-xs text-emerald-300"><Check className="h-3.5 w-3.5" /> Inbox verified. Finish creating your account.</p>
+                )}
+                {signupNotice && <p className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-2.5 text-xs text-emerald-300">{signupNotice}</p>}
+                {signupError && (
+                  <p className="rounded-xl border border-red-500/30 bg-red-950/40 p-2.5 text-xs text-red-400">{signupError}</p>
+                )}
+                <button
+                  type="submit"
+                  disabled={isSigningUp}
+                  className="flex h-12 w-full items-center justify-center gap-1.5 rounded-2xl bg-amber-500 text-xs font-bold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:bg-amber-400 active:scale-[0.98] disabled:opacity-60"
+                >
+                  {isSigningUp ? <><Loader2 className="h-4 w-4 animate-spin" /><span>{signupVerificationProof ? 'Creating account...' : 'Verifying code...'}</span></> : <><span>{signupVerificationProof ? 'Finish Account Creation' : 'Verify & Create Account'}</span><ArrowRight className="h-4 w-4" /></>}
+                </button>
+                <div className="flex items-center justify-between gap-3 text-[11px]">
+                  <button
+                    type="button"
+                    disabled={isSigningUp}
+                    onClick={() => { setSignupStep('DETAILS'); setSignupVerificationCode(''); setSignupVerificationProof(''); setSignupVerificationMaskedEmail(''); setSignupError(''); setSignupNotice(''); }}
+                    className="text-zinc-400 hover:text-white disabled:opacity-50"
+                  >Use another address</button>
+                  {!signupVerificationProof && <button type="button" disabled={isSigningUp} onClick={resendSignupVerification} className="font-semibold text-amber-400 hover:text-amber-300 disabled:opacity-50">Resend code</button>}
+                </div>
+              </>
+            ) : (
+              <>
             <div>
               <label className="block text-[11px] font-medium text-zinc-300 mb-1.5 flex items-center gap-1.5">
                 <Mail className="w-3.5 h-3.5 text-amber-400" /> Email Address
@@ -341,7 +463,7 @@ export const AuthGate: FC<Props> = ({ onLoginUser }) => {
                   type={showSignupPassword ? 'text' : 'password'}
                   autoComplete="new-password"
                   required
-                  placeholder="Create a strong password (min 4 chars)"
+                  placeholder="Create a strong password (min 6 chars)"
                   value={signupPassword}
                   onChange={(e) => setSignupPassword(e.target.value)}
                   className="w-full rounded-2xl border border-zinc-800 bg-zinc-950 px-3.5 py-2.5 text-xs text-zinc-100 placeholder-zinc-600 focus:border-amber-500 focus:outline-none pr-10"
@@ -443,7 +565,7 @@ export const AuthGate: FC<Props> = ({ onLoginUser }) => {
               {isSigningUp ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Creating serial account...</span>
+                  <span>{requiresSignupEmailVerification(toGmail(signupEmail)) && !signupVerificationProof ? 'Sending verification code...' : 'Creating account...'}</span>
                 </>
               ) : (
                 <>
@@ -452,6 +574,8 @@ export const AuthGate: FC<Props> = ({ onLoginUser }) => {
                 </>
               )}
             </button>
+              </>
+            )}
           </form>
         )}
       </div>

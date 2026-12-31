@@ -11,7 +11,11 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test:agent-referrals": "node --import tsx --test tools/agent-referrals.test.mjs",
-    "test:user-id-integrity": "node --import tsx --test tools/user-id-integrity.test.mjs"
+    "test:user-id-integrity": "node --import tsx --test tools/user-id-integrity.test.mjs",
+    "test:gmail-alias": "node --import tsx --test tools/gmail-alias.test.mjs",
+    "test:signup-email-verification": "node --import tsx --test tools/signup-email-verification.test.mjs",
+    "test:signup-offline-fallback": "node --import tsx --test tools/signup-offline-fallback.test.mjs",
+    "test:game-management-config": "node --import tsx --test tools/game-management-config.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

@@ -4,12 +4,13 @@
  */
 
 import { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
-import { Wallet, Trophy, MessageSquare, Inbox, Download, RefreshCw, Gift, LogOut } from 'lucide-react';
+import { Wallet, Trophy, MessageSquare, Inbox, Download, RefreshCw, Gift, LogOut, Gamepad2 } from 'lucide-react';
 import { BoostPayStore, ToastData } from './services/store';
 import { User, SystemConfig } from './types';
 import { Navbar } from './components/Navbar';
 import { AuthGate } from './components/AuthGate';
 import { WalletView } from './components/WalletView';
+import { GameHub } from './components/GameHub';
 import { CommunityPrompt } from './components/CommunityPrompt';
 import { CurrencyProvider, useCurrency } from './lib/currency';
 const LeaderboardView = lazy(()=> import('./components/LeaderboardView').then(m=> ({ default: m.LeaderboardView })));
@@ -39,7 +40,7 @@ function AppInner() {
   const [isQROpen, setIsQROpen] = useState(false);
   const [qrPrefill, setQrPrefill] = useState<{ userId: string; name?: string } | null>(null);
   const [systemBanner, setSystemBanner] = useState<{ message: string; title?: string } | null>(null);
-  const [activeTab, setActiveTab] = useState<'WALLET' | 'LEADERBOARD' | 'REFERRAL' | 'INBOX' | 'MESSENGER'>('WALLET');
+  const [activeTab, setActiveTab] = useState<'WALLET' | 'GAMES' | 'LEADERBOARD' | 'REFERRAL' | 'INBOX' | 'MESSENGER'>('WALLET');
   const [chatTargetPeerId, setChatTargetPeerId] = useState<string | null>(null);
 
   // Real-time floating toasts state
@@ -612,6 +613,8 @@ function AppInner() {
               )
             )}
 
+            {activeTab === 'GAMES' && <GameHub />}
+
             {activeTab === 'LEADERBOARD' && (
               <Suspense fallback={<div className="p-6 space-y-3"><div className="h-24 rounded-2xl bg-zinc-900 animate-pulse"/><div className="h-40 rounded-2xl bg-zinc-900 animate-pulse"/></div>}>
                 <LeaderboardView currentUserId={currentUser.id} onSelectPeerForChat={handleOpenPeerChatFromLeaderboard} />
@@ -640,7 +643,7 @@ function AppInner() {
 
           {/* FIXED BOTTOM NAVIGATION BAR */}
           <nav className="fixed bottom-0 left-0 right-0 z-40 border-t border-zinc-800 bg-zinc-950/95 backdrop-blur-md px-3 pt-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))]">
-            <div className={`max-w-md mx-auto grid items-center gap-1 ${isInstalled ? 'grid-cols-5' : 'grid-cols-6'}`}>
+            <div className={`max-w-md mx-auto grid items-center gap-1 ${isInstalled ? 'grid-cols-6' : 'grid-cols-7'}`}>
               {/* 1. Wallet Tab */}
               <button
                 onClick={() => setActiveTab('WALLET')}
@@ -652,7 +655,19 @@ function AppInner() {
                 <span>Wallet</span>
               </button>
 
-              {/* 2. Leaderboard Tab */}
+              {/* 2. Game Hub Tab */}
+              <button
+                onClick={() => setActiveTab('GAMES')}
+                aria-label="Open Game Hub"
+                className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition cursor-pointer min-h-[44px] ${
+                  activeTab === 'GAMES' ? 'text-amber-400 font-bold' : 'text-zinc-500 hover:text-zinc-300'
+                }`}
+              >
+                <Gamepad2 className="w-5 h-5 stroke-[2.2]" />
+                <span>Game</span>
+              </button>
+
+              {/* 3. Leaderboard Tab */}
               <button
                 onClick={() => setActiveTab('LEADERBOARD')}
                 className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition cursor-pointer min-h-[44px] ${

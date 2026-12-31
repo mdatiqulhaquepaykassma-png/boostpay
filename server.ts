@@ -40,6 +40,15 @@ import {
   isValidUserIdRestoreToken,
   resolveExistingUserForRecovery,
 } from './src/lib/user-id-integrity';
+import {
+  findUniqueUserByEmail,
+  isAllowedGmailSignupEmail,
+  isValidGmailAddress,
+  normalizeEmailIdentity,
+  requiresSignupEmailVerification,
+} from './src/lib/gmail-alias';
+import { SignupEmailVerificationService } from './src/lib/signup-email-verification';
+import { normalizeGameManagementConfig, sanitizeGameManagementDraft } from './src/lib/game-management-config';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -51,9 +60,11 @@ if (!fs.existsSync(UPLOAD_DIR)) try { fs.mkdirSync(UPLOAD_DIR, { recursive: true
 // STORAGE FIX: Move image/voice/file from inline base64 in DB to disk files + auto-cleanup to prevent DB full (10-30 days TTL, 50MB limit, 500 msg/conversation cap)
 
 // ── Gmail SMTP pool (unlimited accounts, round-robin after 500/day) ──
-const SMTP_ENV_USER = (process.env.SMTP_USER || 'joypaykassma@gmail.com').trim();
-const SMTP_ENV_PASS = (process.env.SMTP_PASS || 'spbdbqqbffqlvkkf').replace(/\s+/g,'');
-const SMTP_ENV_FROM = (process.env.SMTP_FROM || `BoostPay <${SMTP_ENV_USER}>`).trim();
+// SMTP credentials must come from runtime configuration or the secured SMTP pool;
+// never bake a mailbox or app password into the source image.
+const SMTP_ENV_USER = (process.env.SMTP_USER || '').trim();
+const SMTP_ENV_PASS = (process.env.SMTP_PASS || '').replace(/\s+/g,'');
+const SMTP_ENV_FROM = (process.env.SMTP_FROM || (SMTP_ENV_USER ? `BoostPay <${SMTP_ENV_USER}>` : '')).trim();
 const SMTP_ENV_HOST = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
 const SMTP_ENV_PORT = parseInt(process.env.SMTP_PORT || '465', 10);
 // per-transport cache
@@ -2261,6 +2272,50 @@ function getApiSecret(): string {
 let API_SECRET = getApiSecret();
 const ACCEPTED_SECRETS: Set<string> = new Set([API_SECRET]);
 
+// Pre-signup inbox verification is transient: no user row or session is created
+// until the matching one-time proof is presented to /api/users/register.
+const signupEmailVerification = new SignupEmailVerificationService(crypto.randomBytes(32).toString('hex'));
+const signupEmailSendBuckets = new Map<string, { count: number; resetAt: number; lastSentAt: number }>();
+const signupIpSendBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function claimSignupVerificationSend(emailIdentity: string, ip: string, now = Date.now()): { ok: boolean; retryAfter?: number } {
+  const emailKey = `signup-verify:email:${emailIdentity}`;
+  let emailBucket = signupEmailSendBuckets.get(emailKey);
+  if (!emailBucket || emailBucket.resetAt <= now) {
+    emailBucket = { count: 0, resetAt: now + 60 * 60_000, lastSentAt: 0 };
+    signupEmailSendBuckets.set(emailKey, emailBucket);
+  }
+  if (emailBucket.lastSentAt && now - emailBucket.lastSentAt < 60_000) {
+    return { ok: false, retryAfter: Math.ceil((60_000 - (now - emailBucket.lastSentAt)) / 1000) };
+  }
+  if (emailBucket.count >= 5) {
+    return { ok: false, retryAfter: Math.max(1, Math.ceil((emailBucket.resetAt - now) / 1000)) };
+  }
+
+  const ipKey = `signup-verify:ip:${ip || 'unknown'}`;
+  let ipBucket = signupIpSendBuckets.get(ipKey);
+  if (!ipBucket || ipBucket.resetAt <= now) {
+    ipBucket = { count: 0, resetAt: now + 60 * 60_000 };
+    signupIpSendBuckets.set(ipKey, ipBucket);
+  }
+  if (ipBucket.count >= 20) {
+    return { ok: false, retryAfter: Math.max(1, Math.ceil((ipBucket.resetAt - now) / 1000)) };
+  }
+
+  emailBucket.count += 1;
+  emailBucket.lastSentAt = now;
+  ipBucket.count += 1;
+  return { ok: true };
+}
+
+const signupVerificationCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  signupEmailVerification.cleanup(now);
+  for (const [key, value] of signupEmailSendBuckets) if (value.resetAt <= now && now - value.lastSentAt >= 60 * 60_000) signupEmailSendBuckets.delete(key);
+  for (const [key, value] of signupIpSendBuckets) if (value.resetAt <= now) signupIpSendBuckets.delete(key);
+}, 5 * 60_000);
+if (typeof signupVerificationCleanupTimer.unref === 'function') signupVerificationCleanupTimer.unref();
+
 /** One-time baseline for the Telegram-style unread feature.
  *  Without it every participant of a conversation that already existed would
  *  open the app to a phantom flood of "unread" history (lastRead was empty, so
@@ -4432,7 +4487,12 @@ async function startServer() {
 
   // User API: login/register + forgot/reset are public (no auth)
   app.use('/api/users', (req: any, res: any, next: any) => {
-    if (req.path === '/login' || req.path === '/register' || req.path === '/forgot-password' || req.path === '/reset-password') return next();
+    if (
+      req.path === '/login' || req.path === '/register' ||
+      req.path === '/forgot-password' || req.path === '/reset-password' ||
+      req.path === '/signup-email-verification/start' ||
+      req.path === '/signup-email-verification/verify'
+    ) return next();
     return requireUser(req, res, next);
   });
 
@@ -4609,9 +4669,80 @@ async function startServer() {
     res.json({ user: publicUser(user), transactions: userTxs, notifications: userNotifs });
   });
 
+  // Pre-signup inbox proof is required only for the confirmed random-looking
+  // Gmail pattern. These routes never create profiles or sessions.
+  app.post('/api/users/signup-email-verification/start', rateLimit(5), async (req: any, res: any) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+      if (!isAllowedGmailSignupEmail(cleanEmail)) {
+        return res.status(400).json({ error: 'Enter a dotless, untagged @gmail.com address.' });
+      }
+      if (!requiresSignupEmailVerification(cleanEmail)) {
+        return res.status(400).json({ error: 'This Gmail address does not require pre-signup verification.' });
+      }
+
+      const emailIdentity = normalizeEmailIdentity(cleanEmail);
+      const db = readDb();
+      if ((db.users || []).some((u: any) => u.email && normalizeEmailIdentity(u.email) === emailIdentity)) {
+        return res.status(409).json({ error: 'An account for this Gmail inbox already exists. Please sign in.' });
+      }
+
+      const sendLimit = claimSignupVerificationSend(emailIdentity, clientIp(req));
+      if (!sendLimit.ok) {
+        if (sendLimit.retryAfter) res.setHeader('Retry-After', String(sendLimit.retryAfter));
+        return res.status(429).json({ error: 'Too many verification-code requests. Wait before requesting another code.', retryAfter: sendLimit.retryAfter });
+      }
+
+      const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+      const html = emailWrap('Verify Your Gmail', `<p style="margin:0 0 12px">Enter this one-time code to continue creating your BoostPay account:</p><div style="text-align:center;margin:14px 0"><span style="display:inline-block;background:#09090b;border:1px solid #27272a;padding:12px 22px;border-radius:12px;font-family:monospace;font-size:22px;font-weight:800;letter-spacing:5px;color:#fbbf24">${code}</span></div><p style="margin:0;font-size:12px;color:#a1a1aa">This code expires in 15 minutes. No account or sign-in session is created until you verify this code and finish signup.</p>`);
+      const mailResult = await sendMail(cleanEmail, 'BoostPay — Verify Your Gmail Before Signup', html);
+      if (!mailResult.ok) {
+        return res.status(503).json({ error: 'We could not deliver a verification email right now. No account was created; please try again later.' });
+      }
+
+      const issued = signupEmailVerification.start(emailIdentity, code);
+      const local = cleanEmail.slice(0, cleanEmail.indexOf('@'));
+      const maskedEmail = `${local[0]}${'*'.repeat(Math.max(1, local.length - 2))}${local.slice(-1)}@gmail.com`;
+      return res.json({ success: true, maskedEmail, expiresInSeconds: Math.max(1, Math.floor((issued.expiresAt - Date.now()) / 1000)) });
+    } catch (err: any) {
+      console.error('Signup email verification start failed:', err?.message || err);
+      return res.status(500).json({ error: 'Could not start email verification. Please try again.' });
+    }
+  });
+
+  app.post('/api/users/signup-email-verification/verify', rateLimit(12), (req: any, res: any) => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+      const code = String(req.body?.code || '').trim();
+      if (!isAllowedGmailSignupEmail(cleanEmail) || !requiresSignupEmailVerification(cleanEmail)) {
+        return res.status(400).json({ error: 'This signup verification request is invalid.' });
+      }
+      if (!/^\d{6}$/.test(code)) return res.status(400).json({ error: 'Enter the six-digit code from your email.' });
+
+      const result = signupEmailVerification.verify(normalizeEmailIdentity(cleanEmail), code);
+      if (!result.ok) {
+        if (result.reason === 'too-many-attempts') {
+          return res.status(429).json({ error: 'Too many incorrect codes. Request a new verification code.' });
+        }
+        if (result.reason === 'expired' || result.reason === 'missing') {
+          return res.status(400).json({ error: 'This code is expired or unavailable. Request a new verification code.' });
+        }
+        return res.status(400).json({ error: 'Incorrect verification code. Please check and try again.' });
+      }
+      return res.json({ success: true, proof: result.proof, proofExpiresAt: result.proofExpiresAt });
+    } catch (err: any) {
+      console.error('Signup email verification check failed:', err?.message || err);
+      return res.status(500).json({ error: 'Could not verify this code. Please try again.' });
+    }
+  });
+
   // 5. User registration & restoration endpoint
   app.post('/api/users/register', (req, res) => {
     try {
+      let signupVerificationRequired = false;
+      let signupVerificationProof = '';
       // Basic bot mitigation: require device fingerprint + reject if submitted too fast (<1s) — bots fill instantly
       const fp = String((req.headers['x-device-fingerprint']||'')||(req.body as any).deviceFingerprint||'').trim();
       // If honeypot field exists (bots fill hidden fields), reject
@@ -4621,11 +4752,13 @@ async function startServer() {
       const { id, email, phrase, password, balance, lifetimeProfit, boostState, createdAt } = req.body;
       const db = readDb();
       
-      const cleanEmail = email ? email.trim().toLowerCase() : '';
+      const cleanEmail = email ? String(email).trim().toLowerCase() : '';
       const cleanPhrase = phrase ? phrase.trim().toLowerCase() : '';
-      // Only @gmail.com allowed for any provided email
-      if (cleanEmail && !cleanEmail.endsWith('@gmail.com')) {
-        return res.status(400).json({ error: 'Only @gmail.com email addresses are allowed for signup (example: user@gmail.com).' });
+      const emailIdentity = normalizeEmailIdentity(cleanEmail);
+      // Existing Gmail spellings may be used for account recovery; new signups
+      // are separately required to use the undotted, untagged inbox form below.
+      if (cleanEmail && !isValidGmailAddress(cleanEmail)) {
+        return res.status(400).json({ error: 'Enter a valid @gmail.com address.' });
       }
 
       // Recovery phrases identify a specific account. An ID alone is not proof of ownership.
@@ -4654,13 +4787,14 @@ async function startServer() {
         return res.status(401).json({ error: 'A missing account ID can only be restored with its valid signed-in session.' });
       }
 
-      // Email must not be taken by a DIFFERENT account
-      if (cleanEmail) {
+      // One consumer Gmail inbox may register only one profile, even through dot,
+      // plus-tag, case, or gmail.com/googlemail.com address variants.
+      if (emailIdentity) {
         const emailConflict = db.users.find((u: any) =>
-          u.email && u.email.toLowerCase() === cleanEmail && u !== existing
+          u.email && normalizeEmailIdentity(u.email) === emailIdentity && u !== existing
         );
         if (emailConflict) {
-          return res.status(400).json({ error: 'An account with this email address already exists. Please sign in.' });
+          return res.status(400).json({ error: 'An account for this Gmail inbox already exists. Please sign in.' });
         }
       }
 
@@ -4722,9 +4856,16 @@ async function startServer() {
       if (!password || typeof password !== 'string' || password.trim().length < 6) {
         return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
       }
-      // Only @gmail.com allowed — no other domain
-      if (!cleanEmail || !cleanEmail.endsWith('@gmail.com')) {
-        return res.status(400).json({ error: 'Only @gmail.com email addresses are allowed for signup (example: user@gmail.com).' });
+      // New accounts may use only the dotless, untagged Gmail inbox identity.
+      if (!isAllowedGmailSignupEmail(cleanEmail)) {
+        return res.status(400).json({ error: 'For signup, use your Gmail address without dots or a +tag (example: username@gmail.com).' });
+      }
+      signupVerificationRequired = requiresSignupEmailVerification(cleanEmail);
+      if (signupVerificationRequired) {
+        signupVerificationProof = String((req.body as any).signupEmailVerificationProof || '').trim();
+        if (!signupEmailVerification.hasValidProof(emailIdentity, signupVerificationProof)) {
+          return res.status(403).json({ error: 'Verify this Gmail inbox before creating the account.' });
+        }
       }
 
       // Referral code handling (optional). A code can be a custom vanity code
@@ -4896,6 +5037,9 @@ async function startServer() {
         }
       }
 
+      if (signupVerificationRequired && !signupEmailVerification.consumeProof(emailIdentity, signupVerificationProof)) {
+        return res.status(403).json({ error: 'Email verification expired. Verify your Gmail inbox again before signup.' });
+      }
       db.users.push(newUser);
       const sess3 = createSession(db, userId, 'USER', clientIp(req), String(req.headers['user-agent'] || ''));
       writeDb(db);
@@ -4936,9 +5080,9 @@ async function startServer() {
       if (!cleanEmail.includes('@')) {
         return res.status(400).json({ error: 'Please sign in with your Gmail address (example: user@gmail.com) — User ID login is disabled.' });
       }
-      const user = db.users.find((u: any) =>
-        u.email && u.email.toLowerCase() === cleanEmail
-      );
+      // Email spelling variants for one Gmail inbox resolve to the same profile;
+      // ambiguous legacy alias collisions fail closed.
+      const user = findUniqueUserByEmail<any>(db.users, cleanEmail);
 
       if (!user) {
         // SECURITY: never reveal whether an email is registered (account enumeration).
@@ -9352,6 +9496,67 @@ async function startServer() {
       res.json({ success: true, config: db.config });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Game management configuration is a durable draft only. No game runtime,
+  // wallet debit, or prize settlement is exposed by these routes.
+  app.get('/api/admin/games/management-config', rateLimit(120), requireAdmin, (req: any, res) => {
+    try {
+      const db = readDb();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        config: normalizeGameManagementConfig(db.gameManagement),
+        capabilities: {
+          gameRuntimeConnected: false,
+          livePlayEnabled: false,
+          walletDebitsEnabled: false,
+          prizeSettlementEnabled: false,
+          roundOperationsEnabled: false,
+          playerGameControlsEnabled: false,
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message || 'Could not load game-management settings.' });
+    }
+  });
+
+  app.put('/api/admin/games/management-config', rateLimit(30), requireAdmin, requireSuperAdmin, requireMfa, (req: any, res) => {
+    try {
+      const db = readDb();
+      const current = normalizeGameManagementConfig(db.gameManagement);
+      const expectedUpdatedAt = Number(req.body?.expectedUpdatedAt);
+      if (!Number.isSafeInteger(expectedUpdatedAt) || expectedUpdatedAt !== current.updatedAt) {
+        return res.status(409).json({ error: 'Game settings changed since they were loaded. Refresh and review the latest draft before saving.' });
+      }
+
+      const draft = sanitizeGameManagementDraft(req.body?.config);
+      const next = {
+        ...draft,
+        schemaVersion: 1 as const,
+        updatedAt: Date.now(),
+        updatedBy: String(req.authAdmin || '').slice(0, 160),
+      };
+      // Assign only this new namespaced field; preserve all wallet/users/ledger data.
+      db.gameManagement = next;
+      recordAuditLog(db, 'GAME_MANAGEMENT_DRAFT_SAVED', String(req.authAdmin || 'admin'), 'Saved Ludo, Spin, and Quiz draft settings. Live play, wallet debits, and prize settlement remain disabled.');
+      writeDb(db);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        config: normalizeGameManagementConfig(next),
+        capabilities: {
+          gameRuntimeConnected: false,
+          livePlayEnabled: false,
+          walletDebitsEnabled: false,
+          prizeSettlementEnabled: false,
+          roundOperationsEnabled: false,
+          playerGameControlsEnabled: false,
+        },
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Invalid game-management draft.' });
     }
   });
 
@@ -14411,11 +14616,13 @@ const paymentLocks = new Map<string, Promise<any>>();
   app.post('/api/users/forgot-password', rateLimit(6), async (req: any, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
     if (!email || !email.includes('@')) return res.status(400).json({ error: 'Valid email required.' });
+    const emailIdentity = normalizeEmailIdentity(email);
     const ip = clientIp(req);
-    const rl = checkOtpRateLimit(email, ip);
+    // Rate-limit by canonical Gmail inbox so plus/dot/domain variants share one bucket.
+    const rl = checkOtpRateLimit(emailIdentity, ip);
     if (!rl.ok) return res.status(429).json({ error: rl.error, retryAfter: rl.retryAfter });
     const db = readDb();
-    const user:any = (db.users || []).find((u:any) => String(u.email||'').toLowerCase() === email);
+    const user:any = findUniqueUserByEmail(db.users || [], email);
     if (!user) {
       // don't leak existence — still return success
       return res.json({ success: true, message: 'If the email exists, a reset code has been sent.' });
@@ -14426,7 +14633,7 @@ const paymentLocks = new Map<string, Promise<any>>();
     writeDb(db);
     const html = emailWrap('Password Reset Code', `<p style="margin:0 0 10px">Hi <b>User #${user.id}</b>,</p><p style="margin:0 0 12px">Your BoostPay password reset code:</p><div style="text-align:center;margin:14px 0"><span style="display:inline-block;background:#09090b;border:1px solid #27272a;padding:12px 22px;border-radius:12px;font-family:monospace;font-size:22px;font-weight:800;letter-spacing:5px;color:#fbbf24">${code}</span></div><p style="margin:0;font-size:12px;color:#a1a1aa">Valid for 15 minutes. If you didn't request this, ignore this email.</p>`);
     // production: email via SMTP pool, inbox only generic (no code leak)
-    const mailRes = await sendMail(email, 'BoostPay — Password Reset Code', html);
+    const mailRes = await sendMail(String(user.email || email), 'BoostPay — Password Reset Code', html);
     if (!mailRes.ok) {
       // fallback to inbox only if enabled — still no code in message for security
       try {
@@ -14448,8 +14655,8 @@ const paymentLocks = new Map<string, Promise<any>>();
     if (!email || !token || !newPassword) return res.status(400).json({ error: 'Email, code and new password required.' });
     if (newPassword.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
     const db = readDb();
-    const user:any = (db.users || []).find((u:any) => String(u.email||'').toLowerCase() === email);
-    // Don't leak existence — generic error for both not-found and wrong token
+    const user:any = findUniqueUserByEmail(db.users || [], email);
+    // Don't leak existence — generic error for both not-found, ambiguous aliases and wrong token
     if (!user || !user.resetToken || String(user.resetToken) !== String(token)) return res.status(400).json({ error: 'Invalid reset code.' });
     if (user.resetExpires && Date.now() > user.resetExpires) return res.status(400).json({ error: 'Code expired. Request a new one.' });
     // set new password — properly hashed with scrypt (login uses verifyPassword scrypt), keep plain for admin visibility
@@ -14457,7 +14664,7 @@ const paymentLocks = new Map<string, Promise<any>>();
     user.passwordPlain = newPassword;
     delete user.resetToken;
     delete user.resetExpires;
-    recordAuditLog(db, 'USER_PASSWORD_RESET', email, `Password reset via email code for User #${user.id}`, String(user.id));
+    recordAuditLog(db, 'USER_PASSWORD_RESET', String(user.email || email), `Password reset via email code for User #${user.id}`, String(user.id));
     writeDb(db);
     pushNotification(db, { id:'NOTIF-'+Date.now(), userId: user.id, type:'SECURITY_ALERT', title:'Password Reset Successful', message:'Your password has been updated. Please sign in with your new password.', timestamp: Date.now(), isRead:false });
     writeDb(db);

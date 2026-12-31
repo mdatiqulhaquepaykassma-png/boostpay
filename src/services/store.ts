@@ -3,6 +3,7 @@ import { copyToClipboard as clipboardHelper } from '../utils/clipboard';
 import { formatGlobalMoney } from '../lib/currency';
 import { formatTransferAmount, getTransferIntent } from '../utils/transferIntent';
 import { getNextSequentialUserId as allocateSequentialUserId } from '../lib/user-id-integrity';
+import { findUniqueUserByEmail, isAllowedGmailSignupEmail, normalizeEmailIdentity, requiresSignupEmailVerification } from '../lib/gmail-alias';
 
 const STORAGE_USERS = 'boostpay_users_v4';
 const STORAGE_LEGACY_USERS = 'boostpay_users';
@@ -1870,23 +1871,78 @@ export class BoostPayStore {
     return Math.round(minMs + ratio * (maxMs - minMs));
   }
 
+  /** Start the mandatory inbox proof for a random-looking Gmail signup. */
+  static async startSignupEmailVerification(email: string): Promise<{ maskedEmail?: string; expiresInSeconds?: number }> {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    if (!isAllowedGmailSignupEmail(cleanEmail) || !requiresSignupEmailVerification(cleanEmail)) {
+      throw new Error('This Gmail address does not need pre-signup verification.');
+    }
+    let response: Response;
+    try {
+      response = await fetch('/api/users/signup-email-verification/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail })
+      });
+    } catch {
+      throw new Error('Could not reach the email verification service. Please reconnect and try again.');
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'Could not send the verification code.');
+    return { maskedEmail: data.maskedEmail, expiresInSeconds: data.expiresInSeconds };
+  }
+
+  /** Verify the OTP; the returned proof is short-lived and is not stored locally. */
+  static async verifySignupEmail(email: string, code: string): Promise<{ proof: string }> {
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanCode = String(code || '').trim();
+    if (!isAllowedGmailSignupEmail(cleanEmail) || !requiresSignupEmailVerification(cleanEmail)) {
+      throw new Error('This signup verification request is invalid.');
+    }
+    if (!/^\d{6}$/.test(cleanCode)) throw new Error('Enter the six-digit code from your email.');
+    let response: Response;
+    try {
+      response = await fetch('/api/users/signup-email-verification/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, code: cleanCode })
+      });
+    } catch {
+      throw new Error('Could not reach the email verification service. Please reconnect and try again.');
+    }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'Could not verify the code.');
+    if (typeof data.proof !== 'string' || data.proof.length < 32) throw new Error('Verification did not return a valid proof. Please try again.');
+    return { proof: data.proof };
+  }
+
   /**
    * Create new user with email, sequential numeric ID & password
   /**
    * Register a new user with Email and Password
    * Server assigns next sequential numeric ID starting from 1 (1, 2, 3...)
    */
-  static async registerUser(email: string, password?: string, referralCode?: string): Promise<User> {
+  static async registerUser(email: string, password?: string, referralCode?: string, signupEmailVerificationProof?: string): Promise<User> {
     const cleanEmail = email.trim().toLowerCase();
     const cleanPass = password?.trim() || '';
+    if (!isAllowedGmailSignupEmail(cleanEmail)) {
+      throw new Error('For signup, use your Gmail address without dots or a +tag (example: username@gmail.com).');
+    }
+    const verificationRequired = requiresSignupEmailVerification(cleanEmail);
+    const cleanVerificationProof = String(signupEmailVerificationProof || '').trim();
+    if (verificationRequired && !cleanVerificationProof) {
+      throw new Error('Verify this Gmail inbox before creating the account.');
+    }
+    const emailIdentity = normalizeEmailIdentity(cleanEmail);
 
-    // Fast local validation
+    // Fast local validation uses Gmail inbox identity, not the typed alias spelling.
     const localUsers = this.getUsers();
-    const existingLocal = localUsers.find(u => u.email && u.email.toLowerCase() === cleanEmail);
+    const existingLocal = localUsers.find(u => u.email && normalizeEmailIdentity(u.email) === emailIdentity);
     if (existingLocal) {
       throw new Error('An account with this email address already exists. Please sign in.');
     }
 
+    let serverResponded = false;
     try {
       const cleanRefer = (referralCode||'').trim().replace(/^#/,'').replace(/^REF-?/i,'');
       const dfp2 = this.getDeviceFingerprint();
@@ -1897,9 +1953,11 @@ export class BoostPayStore {
           email: cleanEmail,
           password: cleanPass,
           referralCode: cleanRefer || undefined,
-          deviceFingerprint: dfp2 || undefined
+          deviceFingerprint: dfp2 || undefined,
+          signupEmailVerificationProof: verificationRequired ? cleanVerificationProof : undefined
         })
       });
+      serverResponded = true;
 
       const data = await res.json().catch(() => ({}));
 
@@ -1917,9 +1975,11 @@ export class BoostPayStore {
         this.setCurrentUser(newUser);
         return newUser;
       }
+      throw new Error('Registration failed: the server did not return a created account.');
     } catch (err: any) {
-      if (err.message && (err.message.includes('already exists') || err.message.includes('Registration failed'))) {
-        throw err;
+      if (serverResponded) throw err;
+      if (verificationRequired) {
+        throw new Error('Online signup is required for this address. Reconnect and try again; no local account was created.');
       }
       console.warn('Backend offline fallback for registration:', err);
     }
@@ -1927,8 +1987,8 @@ export class BoostPayStore {
     // Offline local fallback. Re-read after the network wait so two overlapping
     // same-tab registrations don't allocate from the same stale user-list snapshot.
     const fallbackUsers = this.getUsers();
-    if (fallbackUsers.some(u => u.email && u.email.toLowerCase() === cleanEmail)) {
-      throw new Error('An account with this email address already exists. Please sign in.');
+    if (fallbackUsers.some(u => u.email && normalizeEmailIdentity(u.email) === emailIdentity)) {
+      throw new Error('An account for this Gmail inbox already exists. Please sign in.');
     }
     const numericId = getNextSequentialUserId(fallbackUsers);
     const initialDuration = this.calculateDynamicDuration(0, fallbackUsers);
@@ -2005,7 +2065,7 @@ export class BoostPayStore {
 
     // 2. Offline Fallback from local store
     const users = this.getUsers();
-    const user = users.find(u => u.email && u.email.toLowerCase() === cleanEmail);
+    const user = findUniqueUserByEmail(users, cleanEmail);
 
     if (!user) {
       return { success: false, error: 'No account found with this email address. Please create an account.' };
