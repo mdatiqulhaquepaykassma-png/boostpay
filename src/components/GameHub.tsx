@@ -115,7 +115,7 @@ export const GameHub: FC = () => (
     <div className="flex items-start gap-2.5 rounded-2xl border border-amber-500/20 bg-amber-500/[0.06] px-3.5 py-3">
       <LockKeyhole className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
       <p className="text-[10px] leading-relaxed text-zinc-300">
-        Paid play, wallet debits, and prizes are <b className="text-amber-200">disabled</b>. The VPS catalog entries below do not connect to the separate Kheloobet runtime or wallet.
+        <b className="text-emerald-200">Free Play</b> is listed but not playable until the game engine is integrated. <b className="text-amber-200">Real Money is locked</b>; paid play, wallet debits, and prizes remain disabled. The VPS entries do not connect to the separate Kheloobet runtime or wallet.
       </p>
     </div>
 
@@ -140,12 +140,7 @@ export const GameHub: FC = () => (
                 <p className="mt-1 text-[10px] leading-relaxed text-zinc-500">{game.description}</p>
               </div>
             </div>
-            <div className="mt-3 flex items-center justify-between border-t border-zinc-800 pt-3">
-              <span className="text-[10px] text-zinc-500">Rules and server review required</span>
-              <button type="button" disabled className="rounded-xl border border-zinc-700 bg-zinc-800/70 px-3 py-1.5 text-[10px] font-bold text-zinc-500 cursor-not-allowed">
-                Coming soon
-              </button>
-            </div>
+            <ModeOptions />
           </article>
         );
       })}
@@ -168,10 +163,7 @@ export const GameHub: FC = () => (
                 <span className="text-[8px] font-bold uppercase tracking-[0.12em] text-zinc-600">{game.category}</span>
               </div>
             </div>
-            <div className="mt-2.5 flex items-center justify-between border-t border-zinc-800 pt-2">
-              <span className="text-[8px] text-zinc-600">Not integrated</span>
-              <span className="rounded-full border border-zinc-700 px-1.5 py-0.5 text-[7px] font-black uppercase tracking-[0.1em] text-zinc-500">OFF</span>
-            </div>
+            <ModeOptions compact />
           </article>
         ))}
       </div>
@@ -195,6 +187,7 @@ export const GameHub: FC = () => (
               </div>
               <span className="shrink-0 rounded-full border border-zinc-700 px-1.5 py-0.5 text-[7px] font-black uppercase tracking-[0.1em] text-zinc-500">OFF</span>
             </div>
+            <ModeOptions compact />
           </article>
         ))}
       </div>
@@ -205,3 +198,29 @@ export const GameHub: FC = () => (
     </p>
   </section>
 );
+
+function ModeOptions({ compact = false }: { compact?: boolean }) {
+  const size = compact ? 'p-2 text-[8px]' : 'p-2.5 text-[10px]';
+  return (
+    <div className={`mt-3 grid grid-cols-2 ${compact ? 'gap-1.5' : 'gap-2'}`} role="group" aria-label="Game modes">
+      <button
+        type="button"
+        disabled
+        title="Free Play is not playable until this game's runtime is integrated into BoostPay."
+        className={`flex min-w-0 flex-col items-start gap-1 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.06] text-left font-bold text-emerald-200 disabled:cursor-not-allowed ${size}`}
+      >
+        <span>Free Play</span>
+        <span className="font-medium text-emerald-200/60">Not playable yet</span>
+      </button>
+      <button
+        type="button"
+        disabled
+        title="Real Money is locked until rules, legal approval, and server-authoritative wallet and game safeguards are in place."
+        className={`flex min-w-0 flex-col items-start gap-1 rounded-xl border border-amber-500/20 bg-amber-500/[0.06] text-left font-bold text-amber-200 disabled:cursor-not-allowed ${size}`}
+      >
+        <span className="flex items-center gap-1"><LockKeyhole className="h-3 w-3 shrink-0" />Real Money</span>
+        <span className="font-medium text-amber-200/60">Locked</span>
+      </button>
+    </div>
+  );
+}
