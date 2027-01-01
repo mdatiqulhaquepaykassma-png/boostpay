@@ -48,7 +48,14 @@ import {
   requiresSignupEmailVerification,
 } from './src/lib/gmail-alias';
 import { SignupEmailVerificationService } from './src/lib/signup-email-verification';
-import { normalizeGameManagementConfig, sanitizeGameManagementDraft } from './src/lib/game-management-config';
+import {
+  GAME_IDS,
+  applyPaidLaunchRequest,
+  normalizeGameLaunchRequests,
+  normalizeGameManagementConfig,
+  paidLaunchBlockers,
+  sanitizeGameManagementDraft,
+} from './src/lib/game-management-config';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -9504,10 +9511,18 @@ async function startServer() {
   app.get('/api/admin/games/management-config', rateLimit(120), requireAdmin, (req: any, res) => {
     try {
       const db = readDb();
+      const config = normalizeGameManagementConfig(db.gameManagement);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         success: true,
-        config: normalizeGameManagementConfig(db.gameManagement),
+        config,
+        launchRequests: normalizeGameLaunchRequests(db.gameLaunchRequests),
+        liveStates: { LUDO: 'OFF', SPIN: 'OFF', QUIZ: 'OFF' },
+        launchBlockers: {
+          LUDO: paidLaunchBlockers(config, 'LUDO'),
+          SPIN: paidLaunchBlockers(config, 'SPIN'),
+          QUIZ: paidLaunchBlockers(config, 'QUIZ'),
+        },
         capabilities: {
           gameRuntimeConnected: false,
           livePlayEnabled: false,
@@ -9546,6 +9561,13 @@ async function startServer() {
       res.json({
         success: true,
         config: normalizeGameManagementConfig(next),
+        launchRequests: normalizeGameLaunchRequests(db.gameLaunchRequests),
+        liveStates: { LUDO: 'OFF', SPIN: 'OFF', QUIZ: 'OFF' },
+        launchBlockers: {
+          LUDO: paidLaunchBlockers(normalizeGameManagementConfig(next), 'LUDO'),
+          SPIN: paidLaunchBlockers(normalizeGameManagementConfig(next), 'SPIN'),
+          QUIZ: paidLaunchBlockers(normalizeGameManagementConfig(next), 'QUIZ'),
+        },
         capabilities: {
           gameRuntimeConnected: false,
           livePlayEnabled: false,
@@ -9557,6 +9579,68 @@ async function startServer() {
       });
     } catch (err: any) {
       res.status(400).json({ error: err?.message || 'Invalid game-management draft.' });
+    }
+  });
+
+  // Paid-live controls record per-game requests only. This release contains no
+  // runtime activation path, so LIVE always remains OFF regardless of client input.
+  app.post('/api/admin/games/launch-request', rateLimit(20), requireAdmin, requireSuperAdmin, requireMfa, (req: any, res: any) => {
+    try {
+      const gameId = String(req.body?.gameId || '').trim().toUpperCase();
+      if (!GAME_IDS.includes(gameId as (typeof GAME_IDS)[number])) {
+        return res.status(400).json({ error: 'Choose LUDO, SPIN, or QUIZ.' });
+      }
+      const actionValue = String(req.body?.action || '').trim().toUpperCase();
+      if (actionValue !== 'REQUEST_PAID_LIVE' && actionValue !== 'CANCEL_REQUEST') {
+        return res.status(400).json({ error: 'Choose a supported paid-live request action.' });
+      }
+
+      const db = readDb();
+      const config = normalizeGameManagementConfig(db.gameManagement);
+      const expectedUpdatedAt = Number(req.body?.expectedUpdatedAt);
+      if (actionValue === 'REQUEST_PAID_LIVE' && (!Number.isSafeInteger(expectedUpdatedAt) || expectedUpdatedAt !== config.updatedAt)) {
+        return res.status(409).json({ error: 'The draft changed since it was loaded. Refresh before submitting a launch request.' });
+      }
+
+      const currentRequests = normalizeGameLaunchRequests(db.gameLaunchRequests);
+      const nextRequests = applyPaidLaunchRequest(
+        currentRequests,
+        gameId as (typeof GAME_IDS)[number],
+        actionValue as 'REQUEST_PAID_LIVE' | 'CANCEL_REQUEST',
+        String(req.authAdmin || 'admin').slice(0, 160),
+        config.updatedAt,
+      );
+      const changed = JSON.stringify(nextRequests[gameId as (typeof GAME_IDS)[number]]) !== JSON.stringify(currentRequests[gameId as (typeof GAME_IDS)[number]]);
+      if (changed) {
+        db.gameLaunchRequests = nextRequests;
+        const actor = String(req.authAdmin || 'admin').slice(0, 160);
+        if (actionValue === 'REQUEST_PAID_LIVE') {
+          recordAuditLog(db, 'GAME_PAID_LIVE_REQUESTED', actor, `Recorded paid-live request for ${gameId}. Request only; live state remains OFF and wallet/prize operations remain disabled.`);
+        } else {
+          recordAuditLog(db, 'GAME_PAID_LIVE_REQUEST_CANCELLED', actor, `Cancelled paid-live request for ${gameId}. Live state remains OFF.`);
+        }
+        writeDb(db);
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        success: true,
+        request: nextRequests[gameId as (typeof GAME_IDS)[number]],
+        launchRequests: nextRequests,
+        liveState: 'OFF',
+        activationAllowed: false,
+        launchBlockers: paidLaunchBlockers(config, gameId as (typeof GAME_IDS)[number]),
+        capabilities: {
+          gameRuntimeConnected: false,
+          livePlayEnabled: false,
+          walletDebitsEnabled: false,
+          prizeSettlementEnabled: false,
+          roundOperationsEnabled: false,
+          playerGameControlsEnabled: false,
+        },
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Could not record the paid-live request.' });
     }
   });
 

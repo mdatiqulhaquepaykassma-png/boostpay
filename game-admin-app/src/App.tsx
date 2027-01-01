@@ -31,6 +31,11 @@ type Config = {
 };
 type Session = { token: string; email: string; role: 'SUPERADMIN' | 'SUPPORT' };
 type Capability = { gameRuntimeConnected: boolean; livePlayEnabled: boolean; walletDebitsEnabled: boolean; prizeSettlementEnabled: boolean; roundOperationsEnabled: boolean; playerGameControlsEnabled: boolean };
+type PaidLaunchRequest = { status: 'NONE' | 'PENDING' | 'CANCELLED'; requestedAt: number | null; requestedBy: string; requestedDraftUpdatedAt: number | null; cancelledAt: number | null; cancelledBy: string };
+type LaunchRequests = Record<GameId, PaidLaunchRequest>;
+type LaunchAction = 'REQUEST_PAID_LIVE' | 'CANCEL_REQUEST';
+type LaunchBlockers = Record<GameId, string[]>;
+type MfaIntent = { kind: 'SAVE_DRAFT' } | { kind: 'LAUNCH_REQUEST'; gameId: GameId; action: LaunchAction } | null;
 type AuditRow = { id?: string; action?: string; adminEmail?: string; details?: string; timestamp?: number };
 type Toast = { kind: 'ok' | 'error'; message: string };
 type Page = 'OVERVIEW' | 'RULES' | 'OPERATIONS' | 'AUDIT';
@@ -54,6 +59,33 @@ const emptyCapabilities: Capability = {
   gameRuntimeConnected: false, livePlayEnabled: false, walletDebitsEnabled: false,
   prizeSettlementEnabled: false, roundOperationsEnabled: false, playerGameControlsEnabled: false,
 };
+const emptyLaunchRequest = (): PaidLaunchRequest => ({ status: 'NONE', requestedAt: null, requestedBy: '', requestedDraftUpdatedAt: null, cancelledAt: null, cancelledBy: '' });
+const emptyLaunchRequests = (): LaunchRequests => ({ LUDO: emptyLaunchRequest(), SPIN: emptyLaunchRequest(), QUIZ: emptyLaunchRequest() });
+const defaultLaunchBlockers = (): LaunchBlockers => ({
+  LUDO: ['Runtime activation, wallet debits, prize settlement, and legal/rules approval are not available.'],
+  SPIN: ['Runtime activation, wallet debits, prize settlement, and legal/rules approval are not available.'],
+  QUIZ: ['Runtime activation, wallet debits, prize settlement, and legal/rules approval are not available.'],
+});
+function safeLaunchRequests(value: any): LaunchRequests {
+  const result = emptyLaunchRequests();
+  for (const id of GAME_IDS) {
+    const item = value?.[id];
+    if (!item || typeof item !== 'object') continue;
+    if (item.status === 'PENDING' && Number.isSafeInteger(item.requestedAt) && item.requestedAt > 0 && typeof item.requestedBy === 'string' && Number.isSafeInteger(item.requestedDraftUpdatedAt) && item.requestedDraftUpdatedAt >= 0) {
+      result[id] = { ...emptyLaunchRequest(), status: 'PENDING', requestedAt: item.requestedAt, requestedBy: item.requestedBy.slice(0, 160), requestedDraftUpdatedAt: item.requestedDraftUpdatedAt };
+    } else if (item.status === 'CANCELLED' && Number.isSafeInteger(item.requestedAt) && item.requestedAt > 0 && typeof item.requestedBy === 'string' && Number.isSafeInteger(item.cancelledAt) && item.cancelledAt > 0) {
+      result[id] = { status: 'CANCELLED', requestedAt: item.requestedAt, requestedBy: item.requestedBy.slice(0, 160), requestedDraftUpdatedAt: Number.isSafeInteger(item.requestedDraftUpdatedAt) && item.requestedDraftUpdatedAt >= 0 ? item.requestedDraftUpdatedAt : null, cancelledAt: item.cancelledAt, cancelledBy: typeof item.cancelledBy === 'string' ? item.cancelledBy.slice(0, 160) : '' };
+    }
+  }
+  return result;
+}
+function safeLaunchBlockers(value: any): LaunchBlockers {
+  const fallback = defaultLaunchBlockers();
+  for (const id of GAME_IDS) {
+    if (Array.isArray(value?.[id])) fallback[id] = value[id].filter((item: unknown): item is string => typeof item === 'string').slice(0, 20);
+  }
+  return fallback;
+}
 
 async function request<T>(path: string, session: Session, init: RequestInit = {}, mfaToken?: string): Promise<T> {
   const headers = new Headers(init.headers || {});
@@ -84,6 +116,9 @@ export function App() {
   const [config, setConfig] = useState<Config>(emptyConfig);
   const [originalConfig, setOriginalConfig] = useState<Config>(emptyConfig);
   const [capabilities, setCapabilities] = useState<Capability>(emptyCapabilities);
+  const [launchRequests, setLaunchRequests] = useState<LaunchRequests>(emptyLaunchRequests);
+  const [launchBlockers, setLaunchBlockers] = useState<LaunchBlockers>(defaultLaunchBlockers);
+  const [launchBusy, setLaunchBusy] = useState<GameId | null>(null);
   const [auditRows, setAuditRows] = useState<AuditRow[]>([]);
   const [page, setPage] = useState<Page>('OVERVIEW');
   const [selectedGame, setSelectedGame] = useState<GameId>('LUDO');
@@ -92,6 +127,7 @@ export function App() {
   const [saving, setSaving] = useState(false);
   const [auditLoading, setAuditLoading] = useState(false);
   const [toast, setToast] = useState<Toast | null>(null);
+  const [mfaIntent, setMfaIntent] = useState<MfaIntent>(null);
   const [mfaOpen, setMfaOpen] = useState(false);
   const [mfaSetupOpen, setMfaSetupOpen] = useState(false);
   const [mfaCode, setMfaCode] = useState('');
@@ -117,8 +153,12 @@ export function App() {
     setSession(null);
     setConfig(emptyConfig());
     setOriginalConfig(emptyConfig());
+    setLaunchRequests(emptyLaunchRequests());
+    setLaunchBlockers(defaultLaunchBlockers());
+    setLaunchBusy(null);
     setAuditRows([]);
     setHasLoaded(false);
+    setMfaIntent(null);
     setMfaToken('');
     setMfaSetup(null);
   }, []);
@@ -137,10 +177,12 @@ export function App() {
   const loadAll = useCallback(async (activeSession: Session) => {
     setLoading(true);
     try {
-      const result = await request<{ config: Config; capabilities: Capability }>('/api/admin/games/management-config', activeSession);
+      const result = await request<{ config: Config; capabilities: Capability; launchRequests?: LaunchRequests; launchBlockers?: LaunchBlockers }>('/api/admin/games/management-config', activeSession);
       setConfig(result.config);
       setOriginalConfig(result.config);
       setCapabilities(result.capabilities || emptyCapabilities);
+      setLaunchRequests(safeLaunchRequests(result.launchRequests));
+      setLaunchBlockers(safeLaunchBlockers(result.launchBlockers));
       await loadAudit(activeSession);
     } catch (error: any) {
       if (error?.status === 401) logout();
@@ -182,19 +224,23 @@ export function App() {
     if (!session || !isSuperAdmin || saving) return;
     setSaving(true);
     try {
-      const result = await request<{ config: Config }>('/api/admin/games/management-config', session, {
+      const result = await request<{ config: Config; launchRequests?: LaunchRequests; launchBlockers?: LaunchBlockers }>('/api/admin/games/management-config', session, {
         method: 'PUT',
         body: JSON.stringify({ expectedUpdatedAt: originalConfig.updatedAt, config }),
       }, token);
       setConfig(result.config);
       setOriginalConfig(result.config);
+      setLaunchRequests(safeLaunchRequests(result.launchRequests));
+      setLaunchBlockers(safeLaunchBlockers(result.launchBlockers));
       setMfaOpen(false);
+      setMfaIntent(null);
       setMfaError('');
       setMfaCode('');
       showToast('ok', 'Draft settings saved. Live play and all wallet actions remain locked.');
       await loadAudit(session);
     } catch (error: any) {
       if (error?.status === 401 || error?.status === 428) {
+        setMfaIntent({ kind: 'SAVE_DRAFT' });
         setMfaError(error?.message || 'Authenticator verification is required.');
         setMfaOpen(true);
       } else if (error?.status === 409) {
@@ -205,6 +251,50 @@ export function App() {
         showToast('error', error?.message || 'Draft was not saved.');
       }
     } finally { setSaving(false); }
+  };
+
+  const recordLaunchRequest = async (gameId: GameId, action: LaunchAction, token = mfaToken) => {
+    if (!session || !isSuperAdmin || launchBusy) return;
+    if (action === 'REQUEST_PAID_LIVE' && hasUnsavedChanges) {
+      showToast('error', 'Save or discard the rule draft changes before requesting review.');
+      return;
+    }
+    setLaunchBusy(gameId);
+    try {
+      const result = await request<{
+        request: PaidLaunchRequest;
+        launchRequests: LaunchRequests;
+        liveState: 'OFF';
+        activationAllowed: false;
+        launchBlockers: string[];
+      }>('/api/admin/games/launch-request', session, {
+        method: 'POST',
+        body: JSON.stringify({ gameId, action, expectedUpdatedAt: originalConfig.updatedAt }),
+      }, token);
+      setLaunchRequests(safeLaunchRequests(result.launchRequests));
+      setLaunchBlockers((current) => ({ ...current, [gameId]: Array.isArray(result.launchBlockers) ? result.launchBlockers.filter((item) => typeof item === 'string').slice(0, 20) : current[gameId] }));
+      setMfaOpen(false);
+      setMfaIntent(null);
+      setMfaError('');
+      setMfaCode('');
+      showToast('ok', action === 'REQUEST_PAID_LIVE'
+        ? `${GAME_INFO[gameId].label}: paid-live review request recorded. Actual live state remains OFF.`
+        : `${GAME_INFO[gameId].label} remains OFF. Any pending request was cancelled.`);
+      await loadAudit(session);
+    } catch (error: any) {
+      if (error?.status === 401 || error?.status === 428) {
+        setMfaIntent({ kind: 'LAUNCH_REQUEST', gameId, action });
+        setMfaError(error?.message || 'Authenticator verification is required.');
+        setMfaOpen(true);
+      } else if (error?.status === 409) {
+        showToast('error', 'The saved rules changed. Refreshing the panel before you retry.');
+        await loadAll(session);
+      } else if (error?.status === 403) {
+        showToast('error', 'Only a SUPERADMIN with MFA can submit or cancel a paid-live request.');
+      } else {
+        showToast('error', error?.message || 'The request was not recorded. The game remains OFF.');
+      }
+    } finally { setLaunchBusy(null); }
   };
 
   const verifyMfa = async (event: FormEvent) => {
@@ -219,7 +309,9 @@ export function App() {
       setMfaToken(result.mfaToken);
       setMfaOpen(false);
       setMfaCode('');
-      await saveDraft(result.mfaToken);
+      const intent = mfaIntent;
+      if (intent?.kind === 'LAUNCH_REQUEST') await recordLaunchRequest(intent.gameId, intent.action, result.mfaToken);
+      else await saveDraft(result.mfaToken);
     } catch (error: any) {
       if (error?.status === 404) {
         setMfaError('Authenticator is not set up for this admin yet. Set it up below, then confirm the code.');
@@ -253,7 +345,9 @@ export function App() {
       setMfaSetupOpen(false);
       setMfaSetup(null);
       setMfaCode('');
-      await saveDraft(result.mfaToken);
+      const intent = mfaIntent;
+      if (intent?.kind === 'LAUNCH_REQUEST') await recordLaunchRequest(intent.gameId, intent.action, result.mfaToken);
+      else await saveDraft(result.mfaToken);
     } catch (error: any) { setMfaError(error?.message || 'The authenticator code did not verify.'); }
     finally { setMfaBusy(false); }
   };
@@ -302,6 +396,7 @@ export function App() {
     if (gameId) setSelectedGame(gameId);
     setPage('RULES');
   };
+  const mfaIsLaunchRequest = mfaIntent?.kind === 'LAUNCH_REQUEST';
 
   return (
     <>
@@ -387,6 +482,37 @@ export function App() {
             {page === 'OPERATIONS' && <>
               <div className="page-heading"><div><div className="eyebrow">Runtime controls</div><h1 className="page-title">Game operations</h1><p className="page-description">This page shows which control surfaces are wired to the live server. Unavailable actions stay locked instead of pretending to control a game.</p></div><span className="status-pill"><span className="status-dot" /> Runtime disconnected</span></div>
               <SafetyBanner />
+              <section className="card launch-control-section" aria-labelledby="launch-control-title">
+                <div className="section-title launch-section-title"><div><h2 id="launch-control-title">Independent live controls · Ludo, Spin, Quiz</h2><p>Actual runtime state is hard-locked OFF for every game.</p></div><span className="runtime-state"><span className="runtime-dot" />ALL GAMES OFF</span></div>
+                <div className="launch-safety-note"><strong>Request ON records a review request only.</strong> It does not activate a game. Paid play, wallet debits, prizes, rounds, and player controls remain unavailable until rules, approvals, and server-authoritative safeguards are implemented.</div>
+                <div className="launch-grid">
+                  {GAME_IDS.map((id) => {
+                    const Info = GAME_INFO[id];
+                    const Icon = Info.Icon;
+                    const requestState = launchRequests[id] || emptyLaunchRequest();
+                    const pending = requestState.status === 'PENDING';
+                    const stale = pending && requestState.requestedDraftUpdatedAt !== originalConfig.updatedAt;
+                    const requestStatus = pending ? (stale ? 'PENDING · OLDER DRAFT' : 'REQUEST PENDING') : requestState.status === 'CANCELLED' ? 'REQUEST CANCELLED' : 'NO REQUEST';
+                    return <article className="launch-card" key={id} aria-labelledby={`launch-${id}-title`}>
+                      <div className="launch-card-head"><div className="game-symbol"><Icon size={18} /></div><div className="launch-game-name"><h3 id={`launch-${id}-title`}>{Info.label}</h3><span>{Info.subtitle}</span></div><span className="runtime-state"><span className="runtime-dot" />LIVE OFF</span></div>
+                      <div className={`request-status ${pending ? 'pending' : requestState.status === 'CANCELLED' ? 'cancelled' : 'none'}`}>{requestStatus}</div>
+                      {pending ? <p className="request-meta">Submitted {fmtDate(requestState.requestedAt ?? undefined)} by {requestState.requestedBy || 'admin'} · saved draft version {requestState.requestedDraftUpdatedAt ?? '—'}</p> : requestState.status === 'CANCELLED' ? <p className="request-meta">Cancelled {fmtDate(requestState.cancelledAt ?? undefined)} by {requestState.cancelledBy || 'admin'}</p> : <p className="request-meta">No paid-live review request is pending.</p>}
+                      {stale && <p className="request-stale">The saved rules changed after this request. Submit again to create a request for the latest saved draft.</p>}
+                      <div className="launch-actions">
+                        <button className="button primary" type="button" onClick={() => void recordLaunchRequest(id, 'REQUEST_PAID_LIVE')} disabled={!isSuperAdmin || launchBusy !== null || saving || hasUnsavedChanges || (pending && !stale)} title={hasUnsavedChanges ? 'Save or discard the draft changes first' : 'Record an audited request only; this will not turn the game on'}>
+                          {launchBusy === id ? 'Submitting…' : pending && !stale ? 'Request pending' : stale ? 'Request latest draft' : 'Request ON'}
+                        </button>
+                        <button className="button danger" type="button" onClick={() => void recordLaunchRequest(id, 'CANCEL_REQUEST')} disabled={!isSuperAdmin || launchBusy !== null || saving} title="Keep actual live state OFF and cancel any pending request">
+                          OFF · cancel request
+                        </button>
+                      </div>
+                      {!isSuperAdmin && <p className="request-readonly">SUPERADMIN + MFA required to submit or cancel requests.</p>}
+                      {hasUnsavedChanges && isSuperAdmin && <p className="request-readonly">Save or discard the current draft before requesting review.</p>}
+                      <details className="launch-blockers"><summary>Why activation is still blocked ({launchBlockers[id].length})</summary><ul>{launchBlockers[id].map((blocker, index) => <li key={`${id}-blocker-${index}`}>{blocker}</li>)}</ul></details>
+                    </article>;
+                  })}
+                </div>
+              </section>
               <section className="card"><div className="section-title"><h2>Controls available from this deployment</h2><span>Server capability response</span></div><div className="operations-grid">
                 <LockedOperation Icon={Wallet} title="Entry-fee collection" text="No game debit endpoint exists. BoostPay balances cannot be charged for game entries." />
                 <LockedOperation Icon={BadgeCheck} title="Prize settlement" text="No game prize ledger or idempotent settlement endpoint is connected." />
@@ -408,9 +534,9 @@ export function App() {
         </div>
       </div>
 
-      {mfaOpen && <div className="modal-backdrop" role="presentation"><section className="modal" role="dialog" aria-modal="true" aria-labelledby="mfa-title"><div className="section-title"><h2 id="mfa-title">Confirm with authenticator</h2><button className="icon-button" aria-label="Close" onClick={() => { setMfaOpen(false); setMfaCode(''); }}><X size={14} /></button></div><p>Saving a game-settings draft is a sensitive admin change. Enter your current 6-digit TOTP code; it is sent only to the BoostPay API and is not stored by this console.</p>{mfaError && <div className="login-error" style={{ marginBottom: 10 }}>{mfaError}</div>}<form onSubmit={verifyMfa} className="login-form"><div className="field"><label htmlFor="mfa-code">6-digit code</label><input id="mfa-code" className="input" inputMode="numeric" maxLength={6} autoComplete="one-time-code" value={mfaCode} onChange={(event) => setMfaCode(event.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="123456" autoFocus /></div><button className="button primary" type="submit" disabled={mfaBusy || mfaCode.length !== 6}>{mfaBusy ? 'Verifying…' : 'Verify & save draft'} <KeyRound size={13} /></button></form>{isSuperAdmin && <button className="inline-link" style={{ marginTop: 12 }} type="button" onClick={() => void startMfaSetup()} disabled={mfaBusy}><KeyRound size={12} />Set up / replace authenticator</button>}</section></div>}
+      {mfaOpen && <div className="modal-backdrop" role="presentation"><section className="modal" role="dialog" aria-modal="true" aria-labelledby="mfa-title"><div className="section-title"><h2 id="mfa-title">{mfaIsLaunchRequest ? 'Confirm paid-live request' : 'Confirm with authenticator'}</h2><button className="icon-button" aria-label="Close" onClick={() => { setMfaOpen(false); setMfaCode(''); setMfaIntent(null); }}><X size={14} /></button></div><p>{mfaIsLaunchRequest ? 'This submits an audited review request only. The selected game remains actually OFF; play, wallet debits, and prizes stay disabled.' : 'Saving a game-settings draft is a sensitive admin change. Enter your current 6-digit TOTP code; it is sent only to the BoostPay API and is not stored by this console.'}</p>{mfaError && <div className="login-error" style={{ marginBottom: 10 }}>{mfaError}</div>}<form onSubmit={verifyMfa} className="login-form"><div className="field"><label htmlFor="mfa-code">6-digit code</label><input id="mfa-code" className="input" inputMode="numeric" maxLength={6} autoComplete="one-time-code" value={mfaCode} onChange={(event) => setMfaCode(event.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="123456" autoFocus /></div><button className="button primary" type="submit" disabled={mfaBusy || mfaCode.length !== 6}>{mfaBusy ? 'Verifying…' : mfaIsLaunchRequest ? 'Verify & submit request' : 'Verify & save draft'} <KeyRound size={13} /></button></form>{isSuperAdmin && <button className="inline-link" style={{ marginTop: 12 }} type="button" onClick={() => void startMfaSetup()} disabled={mfaBusy}><KeyRound size={12} />Set up / replace authenticator</button>}</section></div>}
 
-      {mfaSetupOpen && mfaSetup && <div className="modal-backdrop" role="presentation"><section className="modal" role="dialog" aria-modal="true" aria-labelledby="mfa-setup-title"><div className="section-title"><h2 id="mfa-setup-title">Set up authenticator</h2><button className="icon-button" aria-label="Close" onClick={() => { setMfaSetupOpen(false); setMfaSetup(null); setMfaCode(''); }}><X size={14} /></button></div><p>Scan the QR with your authenticator app, or enter the manual key. The secret is shown only for this setup response—store it securely in your authenticator.</p><div className="mfa-secret">{mfaSetup.secret}</div>{mfaSetup.qrSvg && <div className="mfa-qr" style={{ display: 'grid', placeItems: 'center', padding: 12, margin: '10px auto', width: 160, height: 160, background: '#fff', borderRadius: 12 }}><img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(mfaSetup.qrSvg)}`} alt="Authenticator setup QR code" /></div>}<form onSubmit={verifySetup} className="login-form"><div className="field"><label htmlFor="mfa-setup-code">Enter the current 6-digit code to verify</label><input id="mfa-setup-code" className="input" inputMode="numeric" maxLength={6} autoComplete="one-time-code" value={mfaCode} onChange={(event) => setMfaCode(event.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="123456" /></div><button className="button primary" type="submit" disabled={mfaBusy || mfaCode.length !== 6}>{mfaBusy ? 'Verifying…' : 'Verify authenticator & save draft'} <KeyRound size={13} /></button></form>{mfaError && <div className="login-error" style={{ marginTop: 10 }}>{mfaError}</div>}</section></div>}
+      {mfaSetupOpen && mfaSetup && <div className="modal-backdrop" role="presentation"><section className="modal" role="dialog" aria-modal="true" aria-labelledby="mfa-setup-title"><div className="section-title"><h2 id="mfa-setup-title">Set up authenticator</h2><button className="icon-button" aria-label="Close" onClick={() => { setMfaSetupOpen(false); setMfaSetup(null); setMfaCode(''); }}><X size={14} /></button></div><p>Scan the QR with your authenticator app, or enter the manual key. The secret is shown only for this setup response—store it securely in your authenticator. After verification, the waiting admin action will continue.</p><div className="mfa-secret">{mfaSetup.secret}</div>{mfaSetup.qrSvg && <div className="mfa-qr" style={{ display: 'grid', placeItems: 'center', padding: 12, margin: '10px auto', width: 160, height: 160, background: '#fff', borderRadius: 12 }}><img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(mfaSetup.qrSvg)}`} alt="Authenticator setup QR code" /></div>}<form onSubmit={verifySetup} className="login-form"><div className="field"><label htmlFor="mfa-setup-code">Enter the current 6-digit code to verify</label><input id="mfa-setup-code" className="input" inputMode="numeric" maxLength={6} autoComplete="one-time-code" value={mfaCode} onChange={(event) => setMfaCode(event.target.value.replace(/\D/g, '').slice(0, 6))} placeholder="123456" /></div><button className="button primary" type="submit" disabled={mfaBusy || mfaCode.length !== 6}>{mfaBusy ? 'Verifying…' : mfaIsLaunchRequest ? 'Verify authenticator & submit request' : 'Verify authenticator & save draft'} <KeyRound size={13} /></button></form>{mfaError && <div className="login-error" style={{ marginTop: 10 }}>{mfaError}</div>}</section></div>}
     </>
   );
 }

@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyPaidLaunchRequest,
+  defaultGameLaunchRequests,
   defaultGameManagementConfig,
+  normalizeGameLaunchRequests,
   normalizeGameManagementConfig,
+  paidLaunchBlockers,
   sanitizeGameManagementDraft,
 } from '../src/lib/game-management-config.ts';
 
@@ -13,6 +17,57 @@ test('defaults keep Ludo, Spin, and Quiz as unconfigured drafts with the propose
   assert.deepEqual(defaults.games.LUDO.approvedCountries, []);
   assert.equal(defaults.games.LUDO.minimumAge, null);
   assert.equal(defaults.games.SPIN.entryFeeAmount, null);
+});
+
+test('paid-live requests default to NONE and normalization never accepts a live-enabled flag', () => {
+  const defaults = defaultGameLaunchRequests();
+  assert.deepEqual(Object.keys(defaults), ['LUDO', 'SPIN', 'QUIZ']);
+  assert.equal(defaults.LUDO.status, 'NONE');
+  assert.equal('liveEnabled' in defaults.LUDO, false);
+  const normalized = normalizeGameLaunchRequests({ LUDO: { status: 'LIVE', liveEnabled: true }, SPIN: { status: 'PENDING' } });
+  assert.equal(normalized.LUDO.status, 'NONE');
+  assert.equal(normalized.SPIN.status, 'NONE');
+});
+
+test('paid-live requests are audit-request states only and can be cancelled idempotently', () => {
+  const pending = applyPaidLaunchRequest(defaultGameLaunchRequests(), 'LUDO', 'REQUEST_PAID_LIVE', 'superadmin@example.com', 0, 1000);
+  assert.equal(pending.LUDO.status, 'PENDING');
+  assert.equal(pending.LUDO.requestedAt, 1000);
+  assert.equal(pending.LUDO.requestedBy, 'superadmin@example.com');
+  assert.equal(pending.LUDO.requestedDraftUpdatedAt, 0);
+  assert.equal('liveEnabled' in pending.LUDO, false);
+  const samePending = applyPaidLaunchRequest(pending, 'LUDO', 'REQUEST_PAID_LIVE', 'superadmin@example.com', 0, 2000);
+  assert.equal(samePending.LUDO.requestedAt, 1000);
+  const cancelled = applyPaidLaunchRequest(pending, 'LUDO', 'CANCEL_REQUEST', 'superadmin@example.com', 0, 3000);
+  assert.equal(cancelled.LUDO.status, 'CANCELLED');
+  assert.equal(cancelled.LUDO.cancelledAt, 3000);
+  assert.equal(cancelled.LUDO.requestedAt, 1000);
+  assert.equal(applyPaidLaunchRequest(cancelled, 'LUDO', 'CANCEL_REQUEST', 'superadmin@example.com', 0, 4000).LUDO.cancelledAt, 3000);
+});
+
+test('launch requests are independent per game and malformed persisted metadata fails closed', () => {
+  const first = applyPaidLaunchRequest(defaultGameLaunchRequests(), 'LUDO', 'REQUEST_PAID_LIVE', 'admin@example.com', 0, 1000);
+  const second = applyPaidLaunchRequest(first, 'QUIZ', 'REQUEST_PAID_LIVE', 'admin@example.com', 0, 2000);
+  assert.equal(second.LUDO.status, 'PENDING');
+  assert.equal(second.QUIZ.status, 'PENDING');
+  assert.equal(second.SPIN.status, 'NONE');
+  const cancelledLudo = applyPaidLaunchRequest(second, 'LUDO', 'CANCEL_REQUEST', 'admin@example.com', 0, 3000);
+  assert.equal(cancelledLudo.LUDO.status, 'CANCELLED');
+  assert.equal(cancelledLudo.QUIZ.status, 'PENDING');
+  const normalized = normalizeGameLaunchRequests({
+    LUDO: { status: 'PENDING', requestedAt: 1000, requestedBy: 'x'.repeat(161), requestedDraftUpdatedAt: 0 },
+    SPIN: { status: 'PENDING', requestedAt: 1000, requestedBy: 'admin@example.com', requestedDraftUpdatedAt: 0, liveEnabled: true },
+  });
+  assert.equal(normalized.LUDO.status, 'NONE');
+  assert.equal(normalized.SPIN.status, 'PENDING');
+  assert.equal('liveEnabled' in normalized.SPIN, false);
+});
+
+test('paid-live request blockers always include missing runtime and settlement gates', () => {
+  const blockers = paidLaunchBlockers(defaultGameManagementConfig(), 'SPIN');
+  assert.ok(blockers.some((item) => /runtime/i.test(item)));
+  assert.ok(blockers.some((item) => /settlement/i.test(item)));
+  assert.ok(blockers.some((item) => /legal approval/i.test(item)));
 });
 
 test('valid draft values are normalized and only draft fields are returned', () => {
