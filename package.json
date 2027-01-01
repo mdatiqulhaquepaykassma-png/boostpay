@@ -15,7 +15,9 @@
     "test:gmail-alias": "node --import tsx --test tools/gmail-alias.test.mjs",
     "test:signup-email-verification": "node --import tsx --test tools/signup-email-verification.test.mjs",
     "test:signup-offline-fallback": "node --import tsx --test tools/signup-offline-fallback.test.mjs",
-    "test:game-management-config": "node --import tsx --test tools/game-management-config.test.mjs"
+    "test:game-management-config": "node --import tsx --test tools/game-management-config.test.mjs",
+    "test:free-play-catalog": "node --import tsx --test tools/free-play-catalog.test.mjs",
+    "test:free-play-ui": "node --import tsx --test tools/free-play-ui.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
