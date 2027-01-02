@@ -56,6 +56,8 @@ import {
   paidLaunchBlockers,
   sanitizeGameManagementDraft,
 } from './src/lib/game-management-config';
+import { createFreePlayRouter } from './src/lib/free-play-router';
+import { createFreePlaySessionService } from './src/lib/free-play-persistence';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2078,6 +2080,10 @@ function newestBackup(): string | null {
 // ===========================================================================
 const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
 let pgPool: any = null;
+const freePlaySessionService = createFreePlaySessionService({
+  getPgPool: () => pgPool,
+  filePath: path.join(DATA_DIR, 'freeplay_sessions.json'),
+});
 let pgDoc: any = null;
 let pgFlushTimer: any = null;
 let pgPending: any = null;
@@ -9506,8 +9512,17 @@ async function startServer() {
     }
   });
 
-  // Game management configuration is a durable draft only. No game runtime,
-  // wallet debit, or prize settlement is exposed by these routes.
+  // Server-authoritative Free Play API. Session state is durable: PostgreSQL is
+  // shared across workers when configured; the JSON-file fallback survives restarts
+  // for single-process deployments. No wallet or paid-game data is used here.
+  app.use('/api/freeplay', createFreePlayRouter({
+    requireUser,
+    rateLimit,
+    sessions: freePlaySessionService,
+  }));
+
+  // Paid-live controls remain request-only. The demo engine above is isolated from
+  // all real-money operations and does not activate any paid mode.
   app.get('/api/admin/games/management-config', rateLimit(120), requireAdmin, (req: any, res) => {
     try {
       const db = readDb();
@@ -9524,6 +9539,7 @@ async function startServer() {
           QUIZ: paidLaunchBlockers(config, 'QUIZ'),
         },
         capabilities: {
+          freePlayEngineConnected: true,
           gameRuntimeConnected: false,
           livePlayEnabled: false,
           walletDebitsEnabled: false,
@@ -9569,6 +9585,7 @@ async function startServer() {
           QUIZ: paidLaunchBlockers(normalizeGameManagementConfig(next), 'QUIZ'),
         },
         capabilities: {
+          freePlayEngineConnected: true,
           gameRuntimeConnected: false,
           livePlayEnabled: false,
           walletDebitsEnabled: false,
@@ -9631,6 +9648,7 @@ async function startServer() {
         activationAllowed: false,
         launchBlockers: paidLaunchBlockers(config, gameId as (typeof GAME_IDS)[number]),
         capabilities: {
+          freePlayEngineConnected: true,
           gameRuntimeConnected: false,
           livePlayEnabled: false,
           walletDebitsEnabled: false,
@@ -17367,6 +17385,7 @@ const paymentLocks = new Map<string, Promise<any>>();
   }
 
   await initPostgres();
+  await freePlaySessionService.initialize();
 
   // Seed the unread checkpoints once so shipping the feature does not mark the
   // entire message history of every existing chat as unread.

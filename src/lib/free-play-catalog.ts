@@ -112,5 +112,6 @@ export const FREEPLAY_KIND_BY_GAME_NAME: Readonly<Record<string, FreePlayKind>> 
 };
 
 export function getFreePlayKind(gameName: string): FreePlayKind | undefined {
+  if (!Object.prototype.hasOwnProperty.call(FREEPLAY_KIND_BY_GAME_NAME, gameName)) return undefined;
   return FREEPLAY_KIND_BY_GAME_NAME[gameName];
 }

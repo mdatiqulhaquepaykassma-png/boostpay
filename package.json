@@ -17,7 +17,10 @@
     "test:signup-offline-fallback": "node --import tsx --test tools/signup-offline-fallback.test.mjs",
     "test:game-management-config": "node --import tsx --test tools/game-management-config.test.mjs",
     "test:free-play-catalog": "node --import tsx --test tools/free-play-catalog.test.mjs",
-    "test:free-play-ui": "node --import tsx --test tools/free-play-ui.test.mjs"
+    "test:free-play-ui": "node --import tsx --test tools/free-play-ui.test.mjs",
+    "test:free-play-engine": "node --import tsx --test tools/free-play-engine.test.mjs",
+    "test:free-play-persistence": "node --import tsx --test tools/free-play-persistence.test.mjs",
+    "test:free-play-routes": "node --import tsx --test tools/free-play-routes.test.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

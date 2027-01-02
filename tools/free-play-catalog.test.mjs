@@ -17,10 +17,10 @@ test('every named BoostPay and VPS title has a free-play renderer', () => {
   for (const name of names) assert.ok(getFreePlayKind(name), `${name} has no free-play renderer`);
 });
 
-test('external modules are deliberately not treated as named local games', () => {
-  assert.equal(getFreePlayKind('Live Provider Games'), undefined);
-  assert.equal(getFreePlayKind('Sportsbook / Odds Feed'), undefined);
-  assert.equal(getFreePlayKind('unknown title'), undefined);
+test('unknown and prototype-like names are not treated as catalog games', () => {
+  for (const name of ['Live Provider Games', 'Sportsbook / Odds Feed', 'unknown title', 'constructor', 'toString', 'valueOf', '__proto__']) {
+    assert.equal(getFreePlayKind(name), undefined, `${name} must not resolve to a game`);
+  }
 });
 
 test('all renderer kinds are in the typed local game set', () => {

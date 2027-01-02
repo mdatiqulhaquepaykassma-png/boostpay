@@ -17,7 +17,7 @@ const BOOSTPAY_GAMES = [
   {
     name: BOOSTPAY_GAME_NAMES[1],
     label: 'PRIZE WHEEL',
-    description: 'A local practice wheel with demo-only point results.',
+    description: 'A server-run practice wheel with non-redeemable point results.',
     icon: Sparkles,
     color: 'text-amber-300',
     border: 'border-amber-500/20',
@@ -42,16 +42,11 @@ const VPS_MODULES = [
 /** All named catalog titles open local Free Play mini-games. Real Money stays locked. */
 export const GameHub: FC = () => {
   const [selectedGame, setSelectedGame] = useState<string | null>(null);
-  const [practicePoints, setPracticePoints] = useState(0);
-  const onAwardPoints = (points: number) => setPracticePoints((current) => current + Math.max(0, Math.floor(points)));
 
   if (selectedGame) {
     return <FreePlayGame
       key={selectedGame}
       gameName={selectedGame}
-      practicePoints={practicePoints}
-      onAwardPoints={onAwardPoints}
-      onResetPoints={() => setPracticePoints(0)}
       onBack={() => setSelectedGame(null)}
     />;
   }
@@ -69,14 +64,14 @@ export const GameHub: FC = () => {
         </div>
         <h1 className="text-xl font-black tracking-tight text-white">Game Hub</h1>
         <p className="mt-1 text-xs leading-relaxed text-zinc-400">
-          Open any of the {BOOSTPAY_GAMES.length} BoostPay titles or {VPS_GAMES.length} named VPS titles in Free Play. These are local mini-game versions, not the original Kheloobet production runtime.
+          Open any of the {BOOSTPAY_GAMES.length} BoostPay titles or {VPS_GAMES.length} named VPS titles in Free Play. BoostPay runs the game rules and round state on its own server; it is not connected to Kheloobet.
         </p>
       </header>
 
       <div className="flex items-start gap-2.5 rounded-2xl border border-emerald-500/20 bg-emerald-500/[0.06] px-3.5 py-3">
         <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300" />
         <p className="text-[10px] leading-relaxed text-zinc-300">
-          Free Play uses local <b className="text-emerald-200">practice points only</b>—no stake, cash value, prizes, transfers, or connection to your BoostPay wallet. <b className="text-amber-200">Real Money remains locked.</b>
+          Free Play uses server-tracked <b className="text-emerald-200">practice points only</b>—no stake, cash value, prizes, transfers, or connection to your BoostPay wallet. <b className="text-amber-200">Real Money remains locked.</b>
         </p>
       </div>
 
@@ -154,7 +149,7 @@ export const GameHub: FC = () => {
       </section>
 
       <p className="px-1 text-center text-[9px] leading-relaxed text-zinc-600">
-        Demo outcomes run in the browser and are not suitable for real-money play. No Kheloobet wallet, provider, sportsbook, payout, bet, or session API is connected.
+        Free Play round outcomes are determined by BoostPay's server and are not suitable for real-money play. No Kheloobet wallet, provider, sportsbook, payout, bet, or session API is connected.
       </p>
     </section>
   );

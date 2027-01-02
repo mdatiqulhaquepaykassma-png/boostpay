@@ -5,7 +5,9 @@ import './index.css';
 
 const App = () => (
   <div className="min-h-screen bg-zinc-950 text-white">
-    <AdminPortal />
+    <React.Suspense fallback={<div className="mx-auto flex min-h-screen max-w-7xl items-center justify-center px-6 text-sm text-zinc-400">Loading admin view…</div>}>
+      <AdminPortal />
+    </React.Suspense>
   </div>
 );
 

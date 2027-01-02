@@ -1,8 +1,8 @@
-import { FC, useState, useEffect } from 'react';
+import { FC, lazy, Suspense, useState, useEffect } from 'react';
 import { X, ShieldCheck, KeyRound, Lock, Eye, EyeOff, Inbox as InboxIcon, LogOut, Check, AlertTriangle, Loader2, Mail, Bell, Volume2, Globe, User as UserIcon, Trash2 } from 'lucide-react';
 import { BoostPayStore } from '../services/store';
 import { User } from '../types';
-import { InboxView } from './InboxView';
+const InboxView = lazy(() => import('./InboxView').then((module) => ({ default: module.InboxView })));
 import { SecurityModal } from './SecurityModal';
 import { useCurrency } from '../lib/currency';
 
@@ -266,7 +266,9 @@ export const SettingsModal: FC<Props> = ({ isOpen, onClose, currentUser, onUserU
 
           {tab === 'INBOX' && (
             <div className="min-h-[400px]">
-              <InboxView userId={currentUser.id} />
+              <Suspense fallback={<div className="flex min-h-[400px] items-center justify-center text-xs text-zinc-400">Loading inbox…</div>}>
+                <InboxView userId={currentUser.id} />
+              </Suspense>
             </div>
           )}
 

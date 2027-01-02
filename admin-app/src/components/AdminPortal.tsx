@@ -1,14 +1,7 @@
-import { FC, useState, useEffect, useRef } from 'react';
+import { FC, lazy, useState, useEffect, useRef } from 'react';
 import { ReferSendCard } from './ReferSendCard';
 import { SendLockCard } from './SendLockCard';
 import { UserWithdrawalControlsCard } from './UserWithdrawalControlsCard';
-import { MoneyFlowView } from './MoneyFlowView';
-import { ReferCodesView } from './ReferCodesView';
-import { CurrencyAdmin } from './CurrencyAdmin';
-import { PaymentAdmin } from './PaymentAdmin';
-import { WalletAgentAdmin } from './WalletAgentAdmin';
-import { SmsBridgeAdmin } from './SmsBridgeAdmin';
-import { PayoutRobotAdmin } from './PayoutRobotAdmin';
 import { TabBoundary } from './TabBoundary';
 import { PushBell } from '../push/PushBell';
 import {
@@ -63,12 +56,29 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { BoostPayStore, copyToClipboard } from '../services/store';
-import { AgentAdminView } from './AgentAdminView';
 import { CallManager, startCallTo } from './CallOverlay';
-import { AnalyticsDashboard, BroadcastView, FraudView, AdminAccountsView, AdminMfaView, DatabaseBrowser, ReferAdminView, AdminSystemSettingsView, SmtpAdminView } from './AdminExtraViews';
 import { User, SystemConfig, Conversation, Message, AuditLog, Transaction } from '../types';
 import { formatPrecisionAmount, formatRatePercent, formatCompoundingRateDual } from '../utils/format';
 import { filterAndSortAdminUsers } from '../utils/adminUserList';
+
+// Keep rarely opened admin tabs out of the initial console bundle.
+const AgentAdminView = lazy(() => import('./AgentAdminView').then((m) => ({ default: m.AgentAdminView })));
+const MoneyFlowView = lazy(() => import('./MoneyFlowView').then((m) => ({ default: m.MoneyFlowView })));
+const ReferCodesView = lazy(() => import('./ReferCodesView').then((m) => ({ default: m.ReferCodesView })));
+const CurrencyAdmin = lazy(() => import('./CurrencyAdmin').then((m) => ({ default: m.CurrencyAdmin })));
+const PaymentAdmin = lazy(() => import('./PaymentAdmin').then((m) => ({ default: m.PaymentAdmin })));
+const WalletAgentAdmin = lazy(() => import('./WalletAgentAdmin').then((m) => ({ default: m.WalletAgentAdmin })));
+const SmsBridgeAdmin = lazy(() => import('./SmsBridgeAdmin').then((m) => ({ default: m.SmsBridgeAdmin })));
+const PayoutRobotAdmin = lazy(() => import('./PayoutRobotAdmin').then((m) => ({ default: m.PayoutRobotAdmin })));
+const AnalyticsDashboard = lazy(() => import('./AdminExtraViews').then((m) => ({ default: m.AnalyticsDashboard })));
+const BroadcastView = lazy(() => import('./AdminExtraViews').then((m) => ({ default: m.BroadcastView })));
+const FraudView = lazy(() => import('./AdminExtraViews').then((m) => ({ default: m.FraudView })));
+const AdminAccountsView = lazy(() => import('./AdminExtraViews').then((m) => ({ default: m.AdminAccountsView })));
+const AdminMfaView = lazy(() => import('./AdminExtraViews').then((m) => ({ default: m.AdminMfaView })));
+const DatabaseBrowser = lazy(() => import('./AdminExtraViews').then((m) => ({ default: m.DatabaseBrowser })));
+const ReferAdminView = lazy(() => import('./AdminExtraViews').then((m) => ({ default: m.ReferAdminView })));
+const AdminSystemSettingsView = lazy(() => import('./AdminExtraViews').then((m) => ({ default: m.AdminSystemSettingsView })));
+const SmtpAdminView = lazy(() => import('./AdminExtraViews').then((m) => ({ default: m.SmtpAdminView })));
 
 const formatCreateDate = (ts?: number) => {
   if (!ts) return '—';
